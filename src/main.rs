@@ -105,6 +105,7 @@ enum PaletteAction {
     ExportMultiCorridorSummary,
     ExportActiveCorridorGeoJson,
     ExportActiveCorridorCsv,
+    ExportActiveAcousticJson,
 }
 
 fn fuzzy_subsequence_score(query: &str, candidate: &str) -> Option<i32> {
@@ -762,6 +763,48 @@ impl AeroFlywayApp {
                     }
                 }
             }
+            PaletteAction::ExportActiveAcousticJson => {
+                let dir = if self.export_dir_input.trim().is_empty() {
+                    PathBuf::from("exports")
+                } else {
+                    PathBuf::from(self.export_dir_input.trim())
+                };
+                if let Err(err) = std::fs::create_dir_all(&dir) {
+                    self.status_line = format!("Acoustic JSON export error: {err}");
+                } else {
+                    let (lat, lon) = self
+                        .acoustics
+                        .recording
+                        .guano_lat_lon
+                        .unwrap_or((self.map.center_lat, self.map.center_lon));
+                    let entry = self.acoustics.spectrogram.to_telemetry_entry(
+                        self.acoustics.recording.source_label.clone(),
+                        lat,
+                        lon,
+                        self.acoustics.recording.guano_lat_lon.is_some(),
+                    );
+                    let out_path = dir.join("aeroflyway_stft_acoustics.json");
+                    match serde_json::to_string_pretty(&entry) {
+                        Ok(txt) => match std::fs::write(&out_path, txt) {
+                            Ok(()) => {
+                                self.status_line = format!(
+                                    "Exported STFT ecoacoustic JSON (Hf={:.3}, BAI={:.1}, NDSI={:+.3}) -> {}",
+                                    entry.shannon_spectral_entropy,
+                                    entry.bioacoustic_index_bai,
+                                    entry.ndsi_index,
+                                    out_path.display()
+                                );
+                            }
+                            Err(err) => {
+                                self.status_line = format!("Acoustic JSON write error: {err}");
+                            }
+                        },
+                        Err(err) => {
+                            self.status_line = format!("Acoustic JSON serialize error: {err}");
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -792,6 +835,7 @@ impl AeroFlywayApp {
             ("Export: Multi-Corridor Lights-Out Summary (JSON + CSV)", "Exports", PaletteAction::ExportMultiCorridorSummary),
             ("Export: Active Corridor RFC 7946 GeoJSON", "Exports", PaletteAction::ExportActiveCorridorGeoJson),
             ("Export: Active Corridor CSV Bundle", "Exports", PaletteAction::ExportActiveCorridorCsv),
+            ("Export: Active STFT Bioacoustic Telemetry JSON", "Exports", PaletteAction::ExportActiveAcousticJson),
         ]
     }
 
@@ -3036,7 +3080,7 @@ impl AeroFlywayApp {
         }
 
         let spec_meta = format!(
-            "File: {} ({:.1} kHz, {:.0} ms, {} pulses)  |  Guild: {} ({})  |  Fc: {:.1} kHz  |  ACI: {:.1}",
+            "File: {} ({:.1} kHz, {:.0} ms, {} pulses)  |  Guild: {} ({})  |  Fc: {:.1} kHz  |  ACI: {:.1}  |  Hf: {:.3}  |  BAI: {:.1}  |  NDSI: {:+.3}",
             self.acoustics.recording.source_label,
             self.acoustics.recording.sample_rate_hz as f64 / 1000.0,
             self.acoustics.spectrogram.duration_ms,
@@ -3045,6 +3089,9 @@ impl AeroFlywayApp {
             self.acoustics.spectrogram.scientific_hint,
             self.acoustics.spectrogram.characteristic_freq_khz,
             self.acoustics.spectrogram.aci_index,
+            self.acoustics.spectrogram.shannon_spectral_entropy,
+            self.acoustics.spectrogram.bioacoustic_index_bai,
+            self.acoustics.spectrogram.ndsi_index,
         );
         ui.small(
             RichText::new(spec_meta)

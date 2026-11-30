@@ -23,7 +23,7 @@
 //! - `aeroflyway inspect-wav`        : Recursive Rayon batch WAV STFT processor + PNG & SQLite pinning
 //! - `aeroflyway sync`               : Headless Open-Meteo + CMIP6 + CAMS + Radar S3 + GLO-90 + biodiversity sync
 
-use crate::acoustics::{compute_stft_spectrogram, load_wav_file};
+use crate::acoustics::{compute_stft_spectrogram, load_wav_file, AcousticTelemetryEntry, CallPulse};
 use crate::basemap::{
     landmarks_for_region, radar_stations_for_region, seed_milkweed_patches_for_region,
     seed_wind_turbines_for_region, skyglow_domes_for_region, FlywayRegion, MilkweedPatch, Taxon,
@@ -104,12 +104,18 @@ struct WavBatchRow {
     file_path: String,
     sample_rate_khz: f64,
     duration_ms: f64,
+    fft_size: usize,
+    hop_size: usize,
     pulses: usize,
+    pulse_list: Vec<CallPulse>,
     fc_khz: f64,
     fmin_khz: f64,
     fmax_khz: f64,
     mean_dur_ms: f64,
     aci_index: f64,
+    shannon_spectral_entropy: f64,
+    bioacoustic_index_bai: f64,
+    ndsi_index: f64,
     lat: f64,
     lon: f64,
     has_guano_gps: bool,
@@ -278,6 +284,7 @@ INSPECT-WAV OPTIONS (`aeroflyway inspect-wav <file_or_dir>`):
   --fft <usize>              Power-of-two STFT window size (256..4096) [default: 1024]
   --pin-db                   Upsert classified bird/bat call detections into SQLite observations
   --export-pngs              Render Magma spectrogram PNGs into <out-dir>/spectrograms/
+  --json-out <path>          Write structured STFT ecoacoustic & pulse JSON report
   --default-lat <f64>        Fallback latitude when WAV has no GUANO Loc Position [default: 44.4128]
   --default-lon <f64>        Fallback longitude when WAV has no GUANO Loc Position [default: -123.3285]
   --db <path>                SQLite WAL database path [default: aeroflyway.db]
@@ -818,6 +825,7 @@ fn run_cli_inspect_wav(args: &[String]) -> Result<(), String> {
     let mut fft_size = 1024usize;
     let mut pin_db = false;
     let mut export_pngs = false;
+    let mut json_out: Option<PathBuf> = None;
     let mut default_lat = 44.4128_f64;
     let mut default_lon = -123.3285_f64;
     let mut db_path = PathBuf::from("aeroflyway.db");
@@ -834,6 +842,10 @@ fn run_cli_inspect_wav(args: &[String]) -> Result<(), String> {
             }
             "--pin-db" => pin_db = true,
             "--export-pngs" => export_pngs = true,
+            "--json-out" => {
+                i += 1;
+                json_out = Some(PathBuf::from(args.get(i).ok_or("Missing value for --json-out")?));
+            }
             "--default-lat" => {
                 i += 1;
                 default_lat = parse_arg_val(args.get(i), "--default-lat")?;
@@ -914,12 +926,18 @@ fn run_cli_inspect_wav(args: &[String]) -> Result<(), String> {
                 file_path: wav_path.display().to_string(),
                 sample_rate_khz: rec.sample_rate_hz as f64 / 1000.0,
                 duration_ms: spec.duration_ms,
+                fft_size: spec.fft_size,
+                hop_size: spec.hop_size,
                 pulses: spec.pulses.len(),
+                pulse_list: spec.pulses,
                 fc_khz: spec.characteristic_freq_khz,
                 fmin_khz: spec.f_min_khz,
                 fmax_khz: spec.f_max_khz,
                 mean_dur_ms: spec.mean_duration_ms,
                 aci_index: spec.aci_index,
+                shannon_spectral_entropy: spec.shannon_spectral_entropy,
+                bioacoustic_index_bai: spec.bioacoustic_index_bai,
+                ndsi_index: spec.ndsi_index,
                 lat,
                 lon,
                 has_guano_gps: rec.guano_lat_lon.is_some(),
@@ -934,13 +952,14 @@ fn run_cli_inspect_wav(args: &[String]) -> Result<(), String> {
     fs::create_dir_all(&out_dir).map_err(|e| format!("Create out-dir error: {e}"))?;
     let csv_out_path = out_dir.join("batch_wav_acoustics.csv");
     let mut csv_txt = String::from(
-        "file_path,sample_rate_khz,duration_ms,pulses,fc_khz,fmin_khz,fmax_khz,mean_dur_ms,aci_index,lat,lon,has_guano_gps,taxon,guild_label,scientific_hint\n",
+        "file_path,sample_rate_khz,duration_ms,pulses,fc_khz,fmin_khz,fmax_khz,mean_dur_ms,aci_index,shannon_spectral_entropy,bioacoustic_index_bai,ndsi_index,lat,lon,has_guano_gps,taxon,guild_label,scientific_hint\n",
     );
 
+    let mut json_entries: Vec<AcousticTelemetryEntry> = Vec::new();
     let mut db_obs = Vec::new();
     println!(
-        "{:<34} {:>7} {:>6} {:>8} {:>8} {:<30}",
-        "File", "SR(kHz)", "Pulses", "Fc(kHz)", "ACI", "Classified Guild"
+        "{:<34} {:>7} {:>6} {:>8} {:>8} {:>6} {:>7} {:<26}",
+        "File", "SR(kHz)", "Pulses", "Fc(kHz)", "ACI", "Hf", "NDSI", "Classified Guild"
     );
 
     for (idx, item) in results.into_iter().enumerate() {
@@ -951,17 +970,19 @@ fn run_cli_inspect_wav(args: &[String]) -> Result<(), String> {
                     .and_then(|s| s.to_str())
                     .unwrap_or(&row.file_path);
                 println!(
-                    "{:<34} {:>7.1} {:>6} {:>8.2} {:>8.1} {:<30}",
+                    "{:<34} {:>7.1} {:>6} {:>8.2} {:>8.1} {:>6.3} {:>+7.3} {:<26}",
                     short_name,
                     row.sample_rate_khz,
                     row.pulses,
                     row.fc_khz,
                     row.aci_index,
+                    row.shannon_spectral_entropy,
+                    row.ndsi_index,
                     row.guild_label,
                 );
 
                 csv_txt.push_str(&format!(
-                    "\"{}\",{:.1},{:.1},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.5},{:.5},{},{},\"{}\",\"{}\"\n",
+                    "\"{}\",{:.1},{:.1},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.4},{:.2},{:.4},{:.5},{:.5},{},{},\"{}\",\"{}\"\n",
                     row.file_path.replace('"', "\"\""),
                     row.sample_rate_khz,
                     row.duration_ms,
@@ -971,6 +992,9 @@ fn run_cli_inspect_wav(args: &[String]) -> Result<(), String> {
                     row.fmax_khz,
                     row.mean_dur_ms,
                     row.aci_index,
+                    row.shannon_spectral_entropy,
+                    row.bioacoustic_index_bai,
+                    row.ndsi_index,
                     row.lat,
                     row.lon,
                     row.has_guano_gps,
@@ -978,6 +1002,30 @@ fn run_cli_inspect_wav(args: &[String]) -> Result<(), String> {
                     row.guild_label.replace('"', "\"\""),
                     row.scientific_hint.replace('"', "\"\""),
                 ));
+
+                json_entries.push(AcousticTelemetryEntry {
+                    file_path: row.file_path.clone(),
+                    sample_rate_khz: row.sample_rate_khz,
+                    duration_ms: row.duration_ms,
+                    fft_size: row.fft_size,
+                    hop_size: row.hop_size,
+                    pulse_count: row.pulses,
+                    fc_khz: row.fc_khz,
+                    f_min_khz: row.fmin_khz,
+                    f_max_khz: row.fmax_khz,
+                    mean_duration_ms: row.mean_dur_ms,
+                    aci_index: row.aci_index,
+                    shannon_spectral_entropy: row.shannon_spectral_entropy,
+                    bioacoustic_index_bai: row.bioacoustic_index_bai,
+                    ndsi_index: row.ndsi_index,
+                    lat: row.lat,
+                    lon: row.lon,
+                    has_guano_gps: row.has_guano_gps,
+                    taxon: row.taxon.code().to_string(),
+                    guild_label: row.guild_label.clone(),
+                    scientific_hint: row.scientific_hint.clone(),
+                    pulses: row.pulse_list,
+                });
 
                 if let Some(png) = &row.png_saved {
                     println!("  -> Saved spectrogram PNG: {png}");
@@ -1013,6 +1061,28 @@ fn run_cli_inspect_wav(args: &[String]) -> Result<(), String> {
         "[AeroFlyway STFT] Wrote acoustic feature table -> {}",
         csv_out_path.display()
     );
+
+    if let Some(json_path) = json_out {
+        if let Some(parent) = json_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Create JSON out-dir error: {e}"))?;
+            }
+        }
+        let payload = serde_json::json!({
+            "schema_version": "aeroflyway_stft_acoustics_v1",
+            "file_count": json_entries.len(),
+            "fft_size": fft_size,
+            "recordings": json_entries,
+        });
+        let json_txt = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("WAV JSON serialize error: {e}"))?;
+        fs::write(&json_path, json_txt).map_err(|e| format!("Write WAV JSON error: {e}"))?;
+        println!(
+            "[AeroFlyway STFT] Wrote structured JSON telemetry -> {}",
+            json_path.display()
+        );
+    }
 
     if pin_db && !db_obs.is_empty() {
         let store = FlywayStore::open(&db_path)?;
@@ -1361,5 +1431,37 @@ mod tests {
         let err = run_cli_compare_corridors(&["--unknown-flag".to_string()])
             .expect_err("unknown flag must fail");
         assert!(err.contains("Unrecognized `compare-corridors` flag"));
+    }
+
+    #[test]
+    fn cli_inspect_wav_writes_csv_and_structured_json_with_ecoacoustic_indices() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "aeroflyway_cli_inspect_wav_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let json_out = tmp_dir.join("wav_report.json");
+        let args = vec![
+            "sample_calls/passerine_nfc_corvallis_48kHz.wav".to_string(),
+            "--out-dir".to_string(),
+            tmp_dir.display().to_string(),
+            "--json-out".to_string(),
+            json_out.display().to_string(),
+        ];
+        run_cli_inspect_wav(&args).expect("inspect-wav CLI succeeds");
+        assert!(tmp_dir.join("batch_wav_acoustics.csv").exists());
+        assert!(json_out.exists());
+
+        let csv_txt = fs::read_to_string(tmp_dir.join("batch_wav_acoustics.csv")).expect("read csv");
+        assert!(csv_txt.contains("shannon_spectral_entropy,bioacoustic_index_bai,ndsi_index"));
+
+        let json_txt = fs::read_to_string(&json_out).expect("read json");
+        let parsed: serde_json::Value = serde_json::from_str(&json_txt).expect("valid json");
+        assert_eq!(parsed["schema_version"], "aeroflyway_stft_acoustics_v1");
+        assert_eq!(parsed["file_count"], 1);
+        assert!(parsed["recordings"][0]["shannon_spectral_entropy"].as_f64().is_some());
+        assert!(parsed["recordings"][0]["bioacoustic_index_bai"].as_f64().is_some());
+        assert!(parsed["recordings"][0]["ndsi_index"].as_f64().is_some());
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

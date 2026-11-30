@@ -19,8 +19,9 @@ Pure-Rust desktop aeroecology GIS (`#![forbid(unsafe_code)]` library core, `#![d
   - Scales turbine longitudinal encounter boxes by `cos(lat)` metric factors (`|Δlat| < 0.032°`, `|Δlon| · cos(lat) < 0.032°`) and integrates rotor-zone bat collision probability with timestep-invariant Poisson hazard `1 - exp(-rate * dt)`.
 - **NEXRAD WSR-88D & ENRAM Aloft Vertical Radar Profiles (`src/ingest.rs`)**:
   - Pure-Rust `VPTS` CSV parser (`radar,datetime,height,u,v,...,dens,sd_vvp`), S/C-band clutter filtering (`sd_vvp`), public S3 probes (`unidata-nexrad-level2-chunks`, `aloftdata.s3-eu-west-1.amazonaws.com`), and Migration Traffic Rate (`MTR`, `birds/km/hr`) integration using actual sorted gate thicknesses `Δh` (supporting `100 m`, `200 m`, `500 m`, or non-uniform bins).
-- **WAV/GUANO STFT Bioacoustics & Pieretti Power ACI (`src/acoustics.rs`)**:
-  - Decodes 8/16/24/32-bit PCM & 32-bit IEEE float `.wav` files with embedded GUANO coordinates, computes power-based (`mag^2`) Pieretti Acoustic Complexity Index across all frames including the final frame, and retains short (`~2 ms`) ultrasonic bat echolocation pulses on multi-second recordings via overlapping analysis hops and max-hold display aggregation.
+- **WAV/GUANO STFT Bioacoustics, Ecoacoustic Indices & Pieretti Power ACI (`src/acoustics.rs`, `src/cli.rs`)**:
+  - Decodes 8/16/24/32-bit PCM & 32-bit IEEE float `.wav` files with embedded GUANO coordinates, computes power-based (`mag^2`) Pieretti Acoustic Complexity Index across all frames including the final frame, normalized Shannon Spectral Entropy (`H_f`), Boelman Bioacoustic Index (`BAI`), and Normalized Difference Soundscape Index (`NDSI`), and retains short (`~2 ms`) ultrasonic bat echolocation pulses on multi-second recordings via overlapping analysis hops and max-hold display aggregation.
+  - Supports `--json-out <path>` in `inspect-wav` and `Ctrl+K` STFT JSON export (`aeroflyway_stft_acoustics.json`) with per-pulse frequency/duration telemetry.
 - **2.5D Oblique & Cross-Sectional Rendering (`src/shaders/map_render.wgsl`, `src/shaders/transect_render.wgsl`, `src/main.rs`)**:
   - Computes normalized perspective clip-space depth (`clip_pos.z`), ground shadow ellipses and vertical altitude drop-lines (`draw(0..18, 0..N)`), `4x4`-subdivided tilted basemap tiles with horizon fade, X-axis distance ticks (`0..total_km`), and viewport aspect-corrected circular transect sprites.
 
@@ -73,8 +74,8 @@ cargo run --release -- batch --region atlantic --ssp ssp245 --doy 268 --hours 72
   --cut-in 3.5,5.0,6.0 --lights-out 0,50,85 --milkweed-add 0,4,8 --temp-offset 0.0,2.0 \
   --smoke-pm25 0,180 --wind-mult 1.0 --precip 0.4 --db aeroflyway.db --out-dir exports --export-best-geojson
 
-# Batch-process WAV recordings or folders via STFT, export Magma PNGs & pin detections to SQLite
-cargo run --release -- inspect-wav sample_calls/ --fft 1024 --export-pngs --pin-db \
+# Batch-process WAV recordings or folders via STFT, export Magma PNGs, JSON telemetry & pin detections to SQLite
+cargo run --release -- inspect-wav sample_calls/ --fft 1024 --export-pngs --json-out exports/wav_report.json --pin-db \
   --default-lat 44.4128 --default-lon -123.3285 --db aeroflyway.db --out-dir exports
 
 # Compare migration mortality & BirdCast Lights-Out curfews across all 5 global corridors (JSON + CSV)
@@ -87,7 +88,7 @@ cargo run --release -- sync --region pacific --ssp ssp245 --warmup-hours 12 \
 
 ## Validation Suite & Empirical Metrics
 
-Run the full unit and headless integration validation suite (`23` tests across `src/lib.rs`, `src/main.rs`, and `tests/headless_validation.rs`):
+Run the full unit and headless integration validation suite (`25` tests across `src/lib.rs`, `src/main.rs`, and `tests/headless_validation.rs`):
 
 ```bash
 cargo test --all-targets

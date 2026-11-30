@@ -20,6 +20,7 @@
 
 use crate::basemap::Taxon;
 use eframe::egui::ColorImage;
+use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::fs;
 use std::path::Path;
@@ -65,7 +66,7 @@ impl WavRecording {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CallPulse {
     pub start_ms: f64,
     pub duration_ms: f64,
@@ -73,6 +74,31 @@ pub struct CallPulse {
     pub f_min_khz: f64,
     pub f_char_khz: f64,
     pub peak_dbfs: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AcousticTelemetryEntry {
+    pub file_path: String,
+    pub sample_rate_khz: f64,
+    pub duration_ms: f64,
+    pub fft_size: usize,
+    pub hop_size: usize,
+    pub pulse_count: usize,
+    pub fc_khz: f64,
+    pub f_min_khz: f64,
+    pub f_max_khz: f64,
+    pub mean_duration_ms: f64,
+    pub aci_index: f64,
+    pub shannon_spectral_entropy: f64,
+    pub bioacoustic_index_bai: f64,
+    pub ndsi_index: f64,
+    pub lat: f64,
+    pub lon: f64,
+    pub has_guano_gps: bool,
+    pub taxon: String,
+    pub guild_label: String,
+    pub scientific_hint: String,
+    pub pulses: Vec<CallPulse>,
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +116,12 @@ pub struct SpectrogramResult {
     pub ridge_khz: Vec<Option<f32>>,
     pub pulses: Vec<CallPulse>,
     pub aci_index: f64,
+    /// Normalized Shannon Spectral Entropy `H_f in [0, 1]` over mean STFT power bins (`b >= 2`).
+    pub shannon_spectral_entropy: f64,
+    /// Boelman Bioacoustic Index (dB * kHz area above band floor in the biophony band).
+    pub bioacoustic_index_bai: f64,
+    /// Normalized Difference Soundscape Index `(B - A) / (B + A) in [-1, +1]`.
+    pub ndsi_index: f64,
     pub characteristic_freq_khz: f64,
     pub f_max_khz: f64,
     pub f_min_khz: f64,
@@ -172,6 +204,39 @@ impl SpectrogramResult {
         let bin = (((freq_khz / nyquist) * self.num_bins as f64) as usize).min(self.num_bins - 1);
         let db = self.power_dbfs[col * self.num_bins + bin];
         (time_ms, freq_khz, db)
+    }
+
+    /// Builds a lightweight serializable acoustic telemetry record (without the full STFT bitmap).
+    pub fn to_telemetry_entry(
+        &self,
+        file_path: impl Into<String>,
+        lat: f64,
+        lon: f64,
+        has_guano_gps: bool,
+    ) -> AcousticTelemetryEntry {
+        AcousticTelemetryEntry {
+            file_path: file_path.into(),
+            sample_rate_khz: self.sample_rate_hz as f64 / 1000.0,
+            duration_ms: self.duration_ms,
+            fft_size: self.fft_size,
+            hop_size: self.hop_size,
+            pulse_count: self.pulses.len(),
+            fc_khz: self.characteristic_freq_khz,
+            f_min_khz: self.f_min_khz,
+            f_max_khz: self.f_max_khz,
+            mean_duration_ms: self.mean_duration_ms,
+            aci_index: self.aci_index,
+            shannon_spectral_entropy: self.shannon_spectral_entropy,
+            bioacoustic_index_bai: self.bioacoustic_index_bai,
+            ndsi_index: self.ndsi_index,
+            lat,
+            lon,
+            has_guano_gps,
+            taxon: self.classified_taxon.code().to_string(),
+            guild_label: self.guild_label.clone(),
+            scientific_hint: self.scientific_hint.clone(),
+            pulses: self.pulses.clone(),
+        }
     }
 }
 
@@ -630,6 +695,9 @@ pub fn compute_stft_spectrogram(rec: &WavRecording, fft_size: usize) -> Spectrog
             if db > global_peak_db {
                 global_peak_db = db;
             }
+            if b == 1 {
+                int_sum_per_bin[1] += pow;
+            }
             if b >= 2 {
                 if db > frame_best_db {
                     frame_best_db = db;
@@ -662,6 +730,65 @@ pub fn compute_stft_spectrogram(rec: &WavRecording, fft_size: usize) -> Spectrog
             }
         }
     }
+
+    // Ecoacoustic summary indices from true full-resolution STFT mean power per bin:
+    // 1. Normalized Shannon Spectral Entropy H_f in [0, 1] across active bins (b in 2..num_bins)
+    let active_bins = num_bins.saturating_sub(2);
+    let total_pow_sum: f64 = int_sum_per_bin.iter().skip(2).sum();
+    let shannon_spectral_entropy = if active_bins >= 2 && total_pow_sum > 1e-18 {
+        let mut h = 0.0_f64;
+        for &p in int_sum_per_bin.iter().skip(2) {
+            if p > 0.0 {
+                let prob = p / total_pow_sum;
+                h -= prob * prob.ln();
+            }
+        }
+        (h / (active_bins as f64).ln()).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // 2. Boelman Bioacoustic Index (BAI): area (dB * kHz) above minimum bin dB in the biophony band
+    //    (2.0..=11.0 kHz for audible bird recordings; 2.0..=80.0 kHz for ultrasonic bat recordings).
+    let frames_f = analysis_frames.max(1) as f64;
+    let nyquist_khz = rec.nyquist_khz();
+    let bin_khz = bin_hz / 1000.0;
+    let bio_top_khz = if nyquist_khz > 30.0 {
+        nyquist_khz.min(80.0)
+    } else {
+        nyquist_khz.min(11.0)
+    };
+    let mut bio_band_dbs = Vec::new();
+    let mut anthro_pow = 0.0_f64;
+    let mut bio_pow = 0.0_f64;
+    for b in 1..num_bins {
+        let f_khz = (b as f64) * bin_khz;
+        let mean_p = int_sum_per_bin[b] / frames_f;
+        if (0.2..2.0).contains(&f_khz) {
+            anthro_pow += mean_p;
+        }
+        if f_khz >= 2.0 && f_khz <= bio_top_khz {
+            bio_pow += mean_p;
+            let db = (10.0 * (mean_p + 1e-18).log10()).clamp(-105.0, 0.0);
+            bio_band_dbs.push(db);
+        }
+    }
+    let bioacoustic_index_bai = if let Some(&min_db) = bio_band_dbs
+        .iter()
+        .min_by(|a, b| a.total_cmp(b))
+    {
+        bio_band_dbs
+            .iter()
+            .map(|&db| (db - min_db).max(0.0) * bin_khz)
+            .sum::<f64>()
+    } else {
+        0.0
+    };
+    let ndsi_index = if anthro_pow + bio_pow > 1e-18 {
+        ((bio_pow - anthro_pow) / (bio_pow + anthro_pow)).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
 
     // Extract active spectral ridge & discrete vocalization pulses (within 24 dB of peak & >= -58 dBFS)
     let gate_db = (global_peak_db - 24.0).max(-58.0);
@@ -761,6 +888,9 @@ pub fn compute_stft_spectrogram(rec: &WavRecording, fft_size: usize) -> Spectrog
         ridge_khz,
         pulses,
         aci_index: aci_total,
+        shannon_spectral_entropy,
+        bioacoustic_index_bai,
+        ndsi_index,
         characteristic_freq_khz: fc,
         f_max_khz: fmax,
         f_min_khz: fmin,
@@ -904,4 +1034,74 @@ fn pseudo_noise(seed: u64) -> f64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
     (z >> 11) as f64 / ((1_u64 << 53) as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_tone_recording(freq_hz: f64, sr_hz: u32, dur_sec: f64, label: &str) -> WavRecording {
+        let n = (sr_hz as f64 * dur_sec).round() as usize;
+        let samples: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = (i as f64) / (sr_hz as f64);
+                (0.55 * (2.0 * PI * freq_hz * t).sin()) as f32
+            })
+            .collect();
+        WavRecording {
+            source_label: label.to_string(),
+            sample_rate_hz: sr_hz,
+            channels: 1,
+            bits_per_sample: 16,
+            samples_mono: samples,
+            guano_lat_lon: None,
+        }
+    }
+
+    #[test]
+    fn ecoacoustic_indices_separate_tonal_biophony_from_anthropophony_and_noise() {
+        let passerine = synthesize_preset_recording(SynthPreset::PasserineNfcDuet48k);
+        let spec_passerine = compute_stft_spectrogram(&passerine, 1024);
+        assert!(
+            spec_passerine.shannon_spectral_entropy >= 0.0
+                && spec_passerine.shannon_spectral_entropy <= 1.0
+        );
+        assert!(
+            spec_passerine.bioacoustic_index_bai > 10.0,
+            "Expected strong biophony BAI on passerine duet, got {}",
+            spec_passerine.bioacoustic_index_bai
+        );
+        assert!(
+            spec_passerine.ndsi_index > 0.5,
+            "Expected biophony-dominated NDSI > 0.5, got {}",
+            spec_passerine.ndsi_index
+        );
+
+        let low_anthro = make_tone_recording(500.0, 48_000, 0.5, "500hz_anthro.wav");
+        let spec_anthro = compute_stft_spectrogram(&low_anthro, 1024);
+        assert!(
+            spec_anthro.ndsi_index < -0.5,
+            "Expected anthropophony-dominated NDSI < -0.5 for 500 Hz tone, got {}",
+            spec_anthro.ndsi_index
+        );
+
+        let noise_samples: Vec<f32> = (0..24_000)
+            .map(|i| ((pseudo_noise(i as u64) * 2.0 - 1.0) * 0.4) as f32)
+            .collect();
+        let noise_rec = WavRecording {
+            source_label: "broadband_noise.wav".to_string(),
+            sample_rate_hz: 48_000,
+            channels: 1,
+            bits_per_sample: 16,
+            samples_mono: noise_samples,
+            guano_lat_lon: None,
+        };
+        let spec_noise = compute_stft_spectrogram(&noise_rec, 1024);
+        assert!(
+            spec_noise.shannon_spectral_entropy > spec_anthro.shannon_spectral_entropy + 0.3,
+            "Broadband noise entropy ({:.3}) should exceed pure tone ({:.3})",
+            spec_noise.shannon_spectral_entropy,
+            spec_anthro.shannon_spectral_entropy
+        );
+    }
 }
