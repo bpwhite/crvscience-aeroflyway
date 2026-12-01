@@ -17,8 +17,9 @@ Pure-Rust desktop aeroecology GIS (`#![forbid(unsafe_code)]` library core, `#![d
   - Passes the exact `curfew_dim` multiplier inside the 192-byte (`12 x vec4`) `GpuSimUniforms` block so GPU compute and CPU `effective_skyglow_radiance_nw` match across both early-dusk shoulder dimming (`0.32`) and peak `23:00-06:00` curfew dimming (`0.88`).
 - **Metric Turbine Encounter Geometry & Continuous-Time Bat Hazard (`src/shaders/compute.wgsl`, `src/physics.rs`)**:
   - Scales turbine longitudinal encounter boxes by `cos(lat)` metric factors (`|Δlat| < 0.032°`, `|Δlon| · cos(lat) < 0.032°`) and integrates rotor-zone bat collision probability with timestep-invariant Poisson hazard `1 - exp(-rate * dt)`.
-- **NEXRAD WSR-88D & ENRAM Aloft Vertical Radar Profiles (`src/ingest.rs`)**:
+- **NEXRAD WSR-88D & ENRAM Aloft Vertical Radar Profiles (`src/ingest.rs`, `src/cli.rs`)**:
   - Pure-Rust `VPTS` CSV parser (`radar,datetime,height,u,v,...,dens,sd_vvp`), S/C-band clutter filtering (`sd_vvp`), public S3 probes (`unidata-nexrad-level2-chunks`, `aloftdata.s3-eu-west-1.amazonaws.com`), and Migration Traffic Rate (`MTR`, `birds/km/hr`) integration using actual sorted gate thicknesses `Δh` (supporting `100 m`, `200 m`, `500 m`, or non-uniform bins).
+  - Computes `bioRad`/`vol2bird` column diagnostics (`RadarColumnDiagnostics`: Vertically Integrated Density `VID` in `birds/km^2`, density-weighted vector speed/track `deg`, Rayleigh directional coherence `R`, height quantiles `H25`/`H50`/`H75`/`H90`, and rotor-zone exposure `%` `<= antenna + 220 m`), exposed in the Radar VPTS dock tab, `Ctrl+K` palette, and `aeroflyway radar --json-out <path>`.
 - **WAV/GUANO STFT Bioacoustics, Ecoacoustic Indices & Pieretti Power ACI (`src/acoustics.rs`, `src/cli.rs`)**:
   - Decodes 8/16/24/32-bit PCM & 32-bit IEEE float `.wav` files with embedded GUANO coordinates, computes power-based (`mag^2`) Pieretti Acoustic Complexity Index across all frames including the final frame, normalized Shannon Spectral Entropy (`H_f`), Boelman Bioacoustic Index (`BAI`), and Normalized Difference Soundscape Index (`NDSI`), and retains short (`~2 ms`) ultrasonic bat echolocation pulses on multi-second recordings via overlapping analysis hops and max-hold display aggregation.
   - Supports `--json-out <path>` in `inspect-wav` and `Ctrl+K` STFT JSON export (`aeroflyway_stft_acoustics.json`) with per-pulse frequency/duration telemetry.
@@ -65,8 +66,8 @@ cargo run --release -- regions
 # Render headless offscreen GPU screenshot (1600x1000 RGBA PNG; view 1=Map/Transect, 2=Radar VPTS, 3=WAV STFT)
 cargo run --release -- --screenshot validation/view1.png --screenshot-view 1
 
-# Inspect regional NEXRAD / Aloft radar vertical profiles or parse a VPTS CSV
-cargo run --release -- radar --region palearctic --smoke-pm25 180 --out-dir exports
+# Inspect regional NEXRAD / Aloft radar vertical profiles or parse a VPTS CSV (+ JSON column diagnostics)
+cargo run --release -- radar --region palearctic --smoke-pm25 180 --out-dir exports --json-out exports/radar_vpts.json
 cargo run --release -- radar --region pacific --vpts-csv sample_vpts.csv
 
 # Run Rayon multi-scenario sweeps jointly varying turbine cut-in, Lights-Out %, milkweed, dTemp & smoke
@@ -88,7 +89,7 @@ cargo run --release -- sync --region pacific --ssp ssp245 --warmup-hours 12 \
 
 ## Validation Suite & Empirical Metrics
 
-Run the full unit and headless integration validation suite (`25` tests across `src/lib.rs`, `src/main.rs`, and `tests/headless_validation.rs`):
+Run the full unit and headless integration validation suite (`28` tests across `src/lib.rs`, `src/main.rs`, and `tests/headless_validation.rs`):
 
 ```bash
 cargo test --all-targets

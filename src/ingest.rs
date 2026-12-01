@@ -288,6 +288,73 @@ pub fn load_vpts_csv_file(
     parse_vpts_csv_text(&raw, fallback_station)
 }
 
+/// Vertically integrated bioRad / vol2bird column summary metrics for a [`VerticalRadarProfile`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RadarColumnDiagnostics {
+    pub vid_birds_per_km2: f64,
+    pub mtr_birds_km_hr: f64,
+    pub peak_altitude_m_asl: f64,
+    pub mean_ground_speed_mps: f64,
+    pub mean_direction_deg: f64,
+    pub vector_dispersion_r: f64,
+    pub q25_height_m_asl: f64,
+    pub median_height_m_asl: f64,
+    pub q75_height_m_asl: f64,
+    pub ceiling_q90_height_m_asl: f64,
+    pub rotor_zone_mtr_pct: f64,
+    pub rotor_zone_vid_pct: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RadarStationReport {
+    pub station_code: String,
+    pub station_name: String,
+    pub network_label: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub antenna_elev_m: f64,
+    pub observed_at: String,
+    pub source_tag: String,
+    pub diagnostics: RadarColumnDiagnostics,
+    pub bins: Vec<RadarAltitudeBin>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RadarVptsJsonReport {
+    pub schema_version: String,
+    pub region_code: String,
+    pub smoke_pm25_ugm3: f64,
+    pub station_count: usize,
+    pub stations: Vec<RadarStationReport>,
+}
+
+fn ordered_bins_with_thickness_km(bins: &[RadarAltitudeBin]) -> Vec<(&RadarAltitudeBin, f64)> {
+    let mut ordered: Vec<&RadarAltitudeBin> = bins.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.height_m_asl
+            .partial_cmp(&b.height_m_asl)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let n = ordered.len();
+    ordered
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| {
+            let dh_m = if n == 1 {
+                200.0
+            } else if i == 0 {
+                ordered[1].height_m_asl - ordered[0].height_m_asl
+            } else if i == n - 1 {
+                ordered[n - 1].height_m_asl - ordered[n - 2].height_m_asl
+            } else {
+                0.5 * (ordered[i + 1].height_m_asl - ordered[i - 1].height_m_asl)
+            };
+            let effective_dh_m = if dh_m > 0.0 { dh_m } else { 200.0 };
+            (b, effective_dh_m / 1000.0)
+        })
+        .collect()
+}
+
 /// Integrates Migration Traffic Rate (`MTR`, birds/km/hr) across altitude bins using each gate's
 /// actual vertical layer thickness `Δh` (km) computed from adjacent sorted bin centers, and returns
 /// `(mtr_birds_km_hr, peak_altitude_m_asl)`.
@@ -295,30 +362,12 @@ pub fn summarize_profile_mtr_and_peak(bins: &[RadarAltitudeBin]) -> (f64, f64) {
     if bins.is_empty() {
         return (0.0, 950.0);
     }
-    let mut ordered: Vec<&RadarAltitudeBin> = bins.iter().collect();
-    ordered.sort_by(|a, b| {
-        a.height_m_asl
-            .partial_cmp(&b.height_m_asl)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let n = ordered.len();
+    let ordered = ordered_bins_with_thickness_km(bins);
     let mut mtr = 0.0_f64;
     let mut best_dens = -1.0_f64;
     let mut peak_alt = 950.0_f64;
 
-    for (i, b) in ordered.iter().enumerate() {
-        let dh_m = if n == 1 {
-            200.0
-        } else if i == 0 {
-            ordered[1].height_m_asl - ordered[0].height_m_asl
-        } else if i == n - 1 {
-            ordered[n - 1].height_m_asl - ordered[n - 2].height_m_asl
-        } else {
-            0.5 * (ordered[i + 1].height_m_asl - ordered[i - 1].height_m_asl)
-        };
-        let effective_dh_m = if dh_m > 0.0 { dh_m } else { 200.0 };
-        let layer_thickness_km = effective_dh_m / 1000.0;
+    for (b, layer_thickness_km) in ordered {
         let speed_km_hr = b.u_mps.hypot(b.v_mps) * 3.6;
         mtr += b.bird_density_per_km3 * speed_km_hr * layer_thickness_km;
         if b.bird_density_per_km3 > best_dens {
@@ -327,6 +376,153 @@ pub fn summarize_profile_mtr_and_peak(bins: &[RadarAltitudeBin]) -> (f64, f64) {
         }
     }
     (mtr, peak_alt)
+}
+
+fn density_quantile_height(cum_weights: &[(f64, f64)], total_vid: f64, q: f64) -> f64 {
+    if cum_weights.is_empty() || total_vid <= 0.0 {
+        return 0.0;
+    }
+    let target = total_vid * q.clamp(0.0, 1.0);
+    let mut prev_cum = 0.0_f64;
+    let mut prev_h = cum_weights[0].0;
+    for &(h, cum) in cum_weights {
+        if cum >= target {
+            let span = (cum - prev_cum).max(1e-12);
+            let frac = ((target - prev_cum) / span).clamp(0.0, 1.0);
+            return prev_h + frac * (h - prev_h);
+        }
+        prev_cum = cum;
+        prev_h = h;
+    }
+    cum_weights.last().map(|x| x.0).unwrap_or(0.0)
+}
+
+/// Computes Dokter et al. (2011) `vol2bird`/`VPTS` column diagnostics for a [`VerticalRadarProfile`]:
+/// Vertically Integrated Density (`VID`), density-weighted vector speed & bearing, Rayleigh directional
+/// coherence `R`, vertical density quantiles (`H25/H50/H75/H90`), and rotor-swept zone exposure (`<= antenna + 220 m`).
+pub fn summarize_radar_column_diagnostics(prof: &VerticalRadarProfile) -> RadarColumnDiagnostics {
+    if prof.bins.is_empty() {
+        return RadarColumnDiagnostics {
+            vid_birds_per_km2: 0.0,
+            mtr_birds_km_hr: prof.mtr_birds_km_hr,
+            peak_altitude_m_asl: prof.peak_altitude_m_asl,
+            mean_ground_speed_mps: 0.0,
+            mean_direction_deg: 0.0,
+            vector_dispersion_r: 0.0,
+            q25_height_m_asl: 0.0,
+            median_height_m_asl: 0.0,
+            q75_height_m_asl: 0.0,
+            ceiling_q90_height_m_asl: 0.0,
+            rotor_zone_mtr_pct: 0.0,
+            rotor_zone_vid_pct: 0.0,
+        };
+    }
+
+    let ordered = ordered_bins_with_thickness_km(&prof.bins);
+    let rotor_ceiling_asl = prof.antenna_elev_m + 220.0;
+
+    let mut vid = 0.0_f64;
+    let mut mtr = 0.0_f64;
+    let mut rotor_vid = 0.0_f64;
+    let mut rotor_mtr = 0.0_f64;
+    let mut weighted_speed = 0.0_f64;
+    let mut sum_u_unit = 0.0_f64;
+    let mut sum_v_unit = 0.0_f64;
+    let mut sum_u_vec = 0.0_f64;
+    let mut sum_v_vec = 0.0_f64;
+    let mut best_dens = -1.0_f64;
+    let mut peak_alt = prof.peak_altitude_m_asl;
+    let mut cum_weights = Vec::with_capacity(ordered.len());
+
+    for (b, dh_km) in ordered {
+        let dens = b.bird_density_per_km3.max(0.0);
+        let bin_vid = dens * dh_km;
+        let speed_mps = b.u_mps.hypot(b.v_mps);
+        let bin_mtr = bin_vid * (speed_mps * 3.6);
+
+        vid += bin_vid;
+        mtr += bin_mtr;
+        if b.height_m_asl <= rotor_ceiling_asl {
+            rotor_vid += bin_vid;
+            rotor_mtr += bin_mtr;
+        }
+        weighted_speed += bin_vid * speed_mps;
+        sum_u_vec += bin_vid * b.u_mps;
+        sum_v_vec += bin_vid * b.v_mps;
+        if speed_mps > 1e-6 {
+            sum_u_unit += bin_vid * (b.u_mps / speed_mps);
+            sum_v_unit += bin_vid * (b.v_mps / speed_mps);
+        }
+        if dens > best_dens {
+            best_dens = dens;
+            peak_alt = b.height_m_asl;
+        }
+        cum_weights.push((b.height_m_asl, vid));
+    }
+
+    let (mean_speed, mean_dir, vec_r, q25, q50, q75, q90) = if vid > 1e-9 {
+        let dir = (sum_u_vec.atan2(sum_v_vec).to_degrees() + 360.0) % 360.0;
+        let r = (sum_u_unit.hypot(sum_v_unit) / vid).clamp(0.0, 1.0);
+        (
+            weighted_speed / vid,
+            dir,
+            r,
+            density_quantile_height(&cum_weights, vid, 0.25),
+            density_quantile_height(&cum_weights, vid, 0.50),
+            density_quantile_height(&cum_weights, vid, 0.75),
+            density_quantile_height(&cum_weights, vid, 0.90),
+        )
+    } else {
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    };
+
+    RadarColumnDiagnostics {
+        vid_birds_per_km2: vid,
+        mtr_birds_km_hr: mtr,
+        peak_altitude_m_asl: peak_alt,
+        mean_ground_speed_mps: mean_speed,
+        mean_direction_deg: mean_dir,
+        vector_dispersion_r: vec_r,
+        q25_height_m_asl: q25,
+        median_height_m_asl: q50,
+        q75_height_m_asl: q75,
+        ceiling_q90_height_m_asl: q90,
+        rotor_zone_mtr_pct: if mtr > 1e-9 { (rotor_mtr / mtr) * 100.0 } else { 0.0 },
+        rotor_zone_vid_pct: if vid > 1e-9 { (rotor_vid / vid) * 100.0 } else { 0.0 },
+    }
+}
+
+/// Serializes one or more [`VerticalRadarProfile`]s with full [`RadarColumnDiagnostics`]
+/// into pretty-printed `aeroflyway_radar_vpts_v1` JSON.
+pub fn format_radar_vpts_json(
+    profiles: &[VerticalRadarProfile],
+    region_code: &str,
+    smoke_pm25_ugm3: f64,
+) -> Result<String, String> {
+    let stations: Vec<RadarStationReport> = profiles
+        .iter()
+        .map(|p| RadarStationReport {
+            station_code: p.station_code.clone(),
+            station_name: p.station_name.clone(),
+            network_label: p.network_label.clone(),
+            lat: p.lat,
+            lon: p.lon,
+            antenna_elev_m: p.antenna_elev_m,
+            observed_at: p.observed_at.clone(),
+            source_tag: p.source_tag.clone(),
+            diagnostics: summarize_radar_column_diagnostics(p),
+            bins: p.bins.clone(),
+        })
+        .collect();
+    let report = RadarVptsJsonReport {
+        schema_version: "aeroflyway_radar_vpts_v1".to_string(),
+        region_code: region_code.to_string(),
+        smoke_pm25_ugm3,
+        station_count: stations.len(),
+        stations,
+    };
+    serde_json::to_string_pretty(&report)
+        .map_err(|e| format!("Radar VPTS JSON serialize error: {e}"))
 }
 
 /// Builds calibrated `VPTS` vertical profiles for all regional radar stations, probing public
@@ -1047,4 +1243,52 @@ fn fetch_ebird_recent(
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn radar_column_diagnostics_computes_vid_vector_mean_quantiles_and_rotor_zone() {
+        // 4 uniform 200 m gates at 200, 400, 600, 800 m ASL; antenna at 100 m -> rotor ceiling 320 m (200 m gate only)
+        // Densities: [25, 50, 15, 10] birds/km^3 -> VID = (25+50+15+10) * 0.2 = 20.0 birds/km^2
+        // Constant southward vector (u=0, v=-10 m/s -> 180 deg, speed 10 m/s, coherence R=1.0)
+        // MTR = 20.0 * 36.0 = 720.0 birds/km/hr; rotor_zone_vid_pct = (5 / 20) * 100 = 25.0%
+        let prof = VerticalRadarProfile {
+            station_code: "KRTX".to_string(),
+            station_name: "Portland / Scappoose OR".to_string(),
+            network_label: "NEXRAD WSR-88D".to_string(),
+            lat: 45.715,
+            lon: -122.965,
+            antenna_elev_m: 100.0,
+            observed_at: "2026-10-01T04:00Z".to_string(),
+            source_tag: "Unit-Test".to_string(),
+            bins: vec![
+                RadarAltitudeBin { height_m_asl: 200.0, bird_density_per_km3: 25.0, u_mps: 0.0, v_mps: -10.0, reflectivity_eta: 250.0, sd_vvp_mps: 3.0 },
+                RadarAltitudeBin { height_m_asl: 400.0, bird_density_per_km3: 50.0, u_mps: 0.0, v_mps: -10.0, reflectivity_eta: 500.0, sd_vvp_mps: 3.2 },
+                RadarAltitudeBin { height_m_asl: 600.0, bird_density_per_km3: 15.0, u_mps: 0.0, v_mps: -10.0, reflectivity_eta: 150.0, sd_vvp_mps: 2.8 },
+                RadarAltitudeBin { height_m_asl: 800.0, bird_density_per_km3: 10.0, u_mps: 0.0, v_mps: -10.0, reflectivity_eta: 100.0, sd_vvp_mps: 2.5 },
+            ],
+            mtr_birds_km_hr: 720.0,
+            peak_altitude_m_asl: 400.0,
+        };
+        let diag = summarize_radar_column_diagnostics(&prof);
+        assert!((diag.vid_birds_per_km2 - 20.0).abs() < 1e-9);
+        assert!((diag.mtr_birds_km_hr - 720.0).abs() < 1e-9);
+        assert!((diag.mean_ground_speed_mps - 10.0).abs() < 1e-9);
+        assert!((diag.mean_direction_deg - 180.0).abs() < 1e-6);
+        assert!((diag.vector_dispersion_r - 1.0).abs() < 1e-9);
+        assert!((diag.rotor_zone_vid_pct - 25.0).abs() < 1e-9);
+        assert!((diag.rotor_zone_mtr_pct - 25.0).abs() < 1e-9);
+        assert!(diag.q25_height_m_asl <= diag.median_height_m_asl);
+        assert!(diag.median_height_m_asl <= diag.q75_height_m_asl);
+        assert!(diag.q75_height_m_asl <= diag.ceiling_q90_height_m_asl);
+
+        let json = format_radar_vpts_json(&[prof], "pacific", 0.0).expect("serialize radar json");
+        let parsed: RadarVptsJsonReport = serde_json::from_str(&json).expect("parse radar json");
+        assert_eq!(parsed.schema_version, "aeroflyway_radar_vpts_v1");
+        assert_eq!(parsed.station_count, 1);
+        assert!((parsed.stations[0].diagnostics.vid_birds_per_km2 - 20.0).abs() < 1e-9);
+    }
 }

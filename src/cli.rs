@@ -34,8 +34,8 @@ use crate::export::{
     export_corridor_csv_bundle, export_corridor_geojson, export_multi_corridor_lights_out_summary,
 };
 use crate::ingest::{
-    build_regional_radar_profiles, load_vpts_csv_file, run_blocking_ingest, Cmip6Scenario,
-    SynopticNodeWeather,
+    build_regional_radar_profiles, format_radar_vpts_json, load_vpts_csv_file,
+    run_blocking_ingest, summarize_radar_column_diagnostics, Cmip6Scenario, SynopticNodeWeather,
 };
 use crate::physics::{
     default_synoptic_nodes_for_region, AeroPhysicsEngine, SeasonPreset, SimulationParams,
@@ -261,6 +261,7 @@ RADAR OPTIONS (`aeroflyway radar`):
   --region <code>            pacific | central | atlantic | palearctic | east_asia [default: pacific]
   --vpts-csv <path>          Parse an Aloft/bioRad VPTS CSV file (`radar,datetime,height,u,v,...,dens,sd_vvp`)
   --smoke-pm25 <f64>         Evaluate smoke-plume ceiling shift on vertical profile [default: 0.0]
+  --json-out <path>          Write structured VPTS column diagnostics & altitude bins JSON report
   --out-dir <dir>            Save `radar_vpts_profiles.csv` table [default: exports]
 
 BATCH OPTIONS (`aeroflyway batch`):
@@ -314,6 +315,7 @@ fn run_cli_radar(args: &[String]) -> Result<(), String> {
     let mut vpts_csv: Option<PathBuf> = None;
     let mut smoke_pm25 = 0.0_f64;
     let mut out_dir = PathBuf::from("exports");
+    let mut json_out: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -332,6 +334,10 @@ fn run_cli_radar(args: &[String]) -> Result<(), String> {
             "--smoke-pm25" => {
                 i += 1;
                 smoke_pm25 = parse_arg_val(args.get(i), "--smoke-pm25")?;
+            }
+            "--json-out" => {
+                i += 1;
+                json_out = Some(PathBuf::from(args.get(i).ok_or("Missing value for --json-out")?));
             }
             "--out-dir" => {
                 i += 1;
@@ -362,9 +368,20 @@ fn run_cli_radar(args: &[String]) -> Result<(), String> {
     );
 
     for p in &profiles {
+        let diag = summarize_radar_column_diagnostics(p);
         println!(
-            "[AeroFlyway v0.6 Radar] {} — {} ({}) | MTR: {:.0} birds/km/hr | Peak Layer: {:.0} m ASL",
-            p.station_code, p.station_name, p.source_tag, p.mtr_birds_km_hr, p.peak_altitude_m_asl
+            "[AeroFlyway v0.6 Radar] {} — {} ({}) | MTR: {:.0} birds/km/hr | VID: {:.1} birds/km^2 | Track: {:.1} m/s @ {:.0} deg (R={:.2}) | H50/H90: {:.0}/{:.0} m ASL | Rotor-Zone: {:.1}%",
+            p.station_code,
+            p.station_name,
+            p.source_tag,
+            diag.mtr_birds_km_hr,
+            diag.vid_birds_per_km2,
+            diag.mean_ground_speed_mps,
+            diag.mean_direction_deg,
+            diag.vector_dispersion_r,
+            diag.median_height_m_asl,
+            diag.ceiling_q90_height_m_asl,
+            diag.rotor_zone_mtr_pct,
         );
         for b in &p.bins {
             buf.push_str(&format!(
@@ -385,6 +402,17 @@ fn run_cli_radar(args: &[String]) -> Result<(), String> {
     }
     fs::write(&csv_out, buf).map_err(|e| format!("Write radar CSV error: {e}"))?;
     println!("[AeroFlyway v0.6 Radar] Saved VPTS altitude table -> {}", csv_out.display());
+
+    if let Some(j_path) = json_out {
+        if let Some(parent) = j_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| format!("Create JSON parent dir failed: {e}"))?;
+            }
+        }
+        let json_txt = format_radar_vpts_json(&profiles, region.code(), smoke_pm25)?;
+        fs::write(&j_path, json_txt).map_err(|e| format!("Write radar JSON error: {e}"))?;
+        println!("[AeroFlyway v0.6 Radar] Saved VPTS column diagnostics JSON -> {}", j_path.display());
+    }
     Ok(())
 }
 
@@ -1462,6 +1490,39 @@ mod tests {
         assert!(parsed["recordings"][0]["shannon_spectral_entropy"].as_f64().is_some());
         assert!(parsed["recordings"][0]["bioacoustic_index_bai"].as_f64().is_some());
         assert!(parsed["recordings"][0]["ndsi_index"].as_f64().is_some());
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cli_radar_writes_csv_and_structured_json_with_column_diagnostics() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "aeroflyway_cli_radar_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let json_out = tmp_dir.join("radar_report.json");
+        let args = vec![
+            "--region".to_string(),
+            "atlantic".to_string(),
+            "--smoke-pm25".to_string(),
+            "120".to_string(),
+            "--out-dir".to_string(),
+            tmp_dir.display().to_string(),
+            "--json-out".to_string(),
+            json_out.display().to_string(),
+        ];
+        run_cli_radar(&args).expect("radar CLI succeeds");
+        assert!(tmp_dir.join("radar_vpts_profiles.csv").exists());
+        assert!(json_out.exists());
+
+        let json_txt = fs::read_to_string(&json_out).expect("read radar json");
+        let parsed: serde_json::Value = serde_json::from_str(&json_txt).expect("valid radar json");
+        assert_eq!(parsed["schema_version"], "aeroflyway_radar_vpts_v1");
+        assert_eq!(parsed["region_code"], "atlantic");
+        assert!(parsed["station_count"].as_u64().unwrap_or(0) >= 1);
+        assert!(parsed["stations"][0]["diagnostics"]["vid_birds_per_km2"].as_f64().is_some());
+        assert!(parsed["stations"][0]["diagnostics"]["median_height_m_asl"].as_f64().is_some());
+        assert!(parsed["stations"][0]["diagnostics"]["rotor_zone_mtr_pct"].as_f64().is_some());
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

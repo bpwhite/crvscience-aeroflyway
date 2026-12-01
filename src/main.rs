@@ -53,8 +53,8 @@ use aeroflyway::gpu_pipeline::{
     MAX_GPU_AGENTS,
 };
 use aeroflyway::ingest::{
-    build_regional_radar_profiles, load_vpts_csv_file, spawn_live_ingest, Cmip6Scenario,
-    IngestPayload,
+    build_regional_radar_profiles, format_radar_vpts_json, load_vpts_csv_file,
+    spawn_live_ingest, summarize_radar_column_diagnostics, Cmip6Scenario, IngestPayload,
 };
 use aeroflyway::map_engine::{BasemapProvider, MapLabelPlacer, MapViewport};
 use aeroflyway::physics::{
@@ -106,6 +106,7 @@ enum PaletteAction {
     ExportActiveCorridorGeoJson,
     ExportActiveCorridorCsv,
     ExportActiveAcousticJson,
+    ExportRadarVptsJson,
 }
 
 fn fuzzy_subsequence_score(query: &str, candidate: &str) -> Option<i32> {
@@ -652,6 +653,52 @@ impl AeroFlywayApp {
         }
     }
 
+    fn export_radar_vpts_json_to_dir(&mut self) {
+        let dir = if self.export_dir_input.trim().is_empty() {
+            PathBuf::from("exports")
+        } else {
+            PathBuf::from(self.export_dir_input.trim())
+        };
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.status_line = format!("Radar VPTS JSON export error: {err}");
+            return;
+        }
+        let out_path = dir.join("aeroflyway_radar_vpts.json");
+        match format_radar_vpts_json(
+            &self.engine.radar_profiles,
+            self.params.region.code(),
+            self.params.smoke_pm25_offset_ugm3,
+        ) {
+            Ok(txt) => match std::fs::write(&out_path, txt) {
+                Ok(()) => {
+                    let active_diag = self
+                        .engine
+                        .radar_profiles
+                        .get(self.selected_radar_idx)
+                        .or_else(|| self.engine.radar_profiles.first())
+                        .map(summarize_radar_column_diagnostics);
+                    if let Some(d) = active_diag {
+                        self.status_line = format!(
+                            "Exported Radar VPTS JSON (VID={:.1} birds/km^2, H50={:.0} m, Rotor={:.1}%) -> {}",
+                            d.vid_birds_per_km2,
+                            d.median_height_m_asl,
+                            d.rotor_zone_mtr_pct,
+                            out_path.display()
+                        );
+                    } else {
+                        self.status_line = format!("Exported Radar VPTS JSON -> {}", out_path.display());
+                    }
+                }
+                Err(err) => {
+                    self.status_line = format!("Radar VPTS JSON write error: {err}");
+                }
+            },
+            Err(err) => {
+                self.status_line = format!("Radar VPTS JSON serialize error: {err}");
+            }
+        }
+    }
+
     fn execute_palette_action(&mut self, action: PaletteAction) {
         match action {
             PaletteAction::OpenStartupHub => {
@@ -805,6 +852,9 @@ impl AeroFlywayApp {
                     }
                 }
             }
+            PaletteAction::ExportRadarVptsJson => {
+                self.export_radar_vpts_json_to_dir();
+            }
         }
     }
 
@@ -836,6 +886,7 @@ impl AeroFlywayApp {
             ("Export: Active Corridor RFC 7946 GeoJSON", "Exports", PaletteAction::ExportActiveCorridorGeoJson),
             ("Export: Active Corridor CSV Bundle", "Exports", PaletteAction::ExportActiveCorridorCsv),
             ("Export: Active STFT Bioacoustic Telemetry JSON", "Exports", PaletteAction::ExportActiveAcousticJson),
+            ("Export: Active Radar VPTS Column Diagnostics JSON", "Exports", PaletteAction::ExportRadarVptsJson),
         ]
     }
 
@@ -2705,6 +2756,9 @@ impl AeroFlywayApp {
                     import_path = Some(p);
                 }
             }
+            if ui.button("Export VPTS JSON").clicked() {
+                self.export_radar_vpts_json_to_dir();
+            }
         });
 
         if let Some((lt, ln)) = jump_coords {
@@ -2741,14 +2795,22 @@ impl AeroFlywayApp {
             return;
         };
 
+        let diag = summarize_radar_column_diagnostics(active_prof);
         ui.small(
             RichText::new(format!(
-                "{} | Source: {} | Antenna: {:.0} m ASL | Migration Traffic Rate (MTR): {:.0} birds/km/hr | Peak Layer: {:.0} m ASL",
+                "{} | Source: {} | Antenna: {:.0} m ASL | MTR: {:.0} birds/km/hr | Peak: {:.0} m ASL | VID: {:.1} birds/km^2 | Track: {:.1} m/s @ {:.0}° (R={:.2}) | H50/H90: {:.0}/{:.0} m | Rotor-Zone: {:.1}%",
                 active_prof.network_label,
                 active_prof.source_tag,
                 active_prof.antenna_elev_m,
-                active_prof.mtr_birds_km_hr,
-                active_prof.peak_altitude_m_asl
+                diag.mtr_birds_km_hr,
+                diag.peak_altitude_m_asl,
+                diag.vid_birds_per_km2,
+                diag.mean_ground_speed_mps,
+                diag.mean_direction_deg,
+                diag.vector_dispersion_r,
+                diag.median_height_m_asl,
+                diag.ceiling_q90_height_m_asl,
+                diag.rotor_zone_mtr_pct,
             ))
             .monospace()
             .color(Color32::from_rgb(165, 243, 252)),
@@ -5408,6 +5470,33 @@ mod tests {
         assert!(export_dir.join("aeroflyway_multi_corridor_lights_out.json").exists());
         assert!(export_dir.join("aeroflyway_multi_corridor_lights_out.csv").exists());
         assert!(app.status_line.contains("Exported 5-corridor Lights-Out summary"));
+
+        let _ = std::fs::remove_dir_all(&export_dir);
+        drop(app);
+        cleanup_db(&db_path);
+    }
+
+    #[test]
+    fn palette_export_radar_vpts_action_writes_diagnostics_json() {
+        let db_path = temp_db("palette_radar_vpts");
+        cleanup_db(&db_path);
+        let export_dir = std::env::temp_dir().join(format!(
+            "aeroflyway_palette_radar_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&export_dir);
+
+        let ctx = egui::Context::default();
+        let mut app = AeroFlywayApp::new_with_wgpu(&ctx, None, db_path.clone(), true);
+        app.export_dir_input = export_dir.display().to_string();
+        app.execute_palette_action(PaletteAction::ExportRadarVptsJson);
+
+        let out_file = export_dir.join("aeroflyway_radar_vpts.json");
+        assert!(out_file.exists());
+        assert!(app.status_line.contains("Exported Radar VPTS JSON"));
+        let txt = std::fs::read_to_string(&out_file).expect("read exported radar json");
+        assert!(txt.contains("aeroflyway_radar_vpts_v1"));
+        assert!(txt.contains("vid_birds_per_km2"));
 
         let _ = std::fs::remove_dir_all(&export_dir);
         drop(app);
