@@ -30,3 +30,9 @@ pub use export::{
     format_multi_corridor_lights_out_csv, CorridorLightsOutInterventionRow,
     MultiCorridorLightsOutSummary,
 };
+pub use physics::{
+    breguet_still_air_endurance_and_range, compute_flight_energetics_audit,
+    drift_compensated_ground_speed_mps, format_flight_energetics_csv,
+    format_flight_energetics_json, AltitudeWindProfitRow, FlightEnergeticsReport,
+    TaxonFlightBudget,
+};

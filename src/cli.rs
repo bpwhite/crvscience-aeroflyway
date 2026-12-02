@@ -38,7 +38,9 @@ use crate::ingest::{
     run_blocking_ingest, summarize_radar_column_diagnostics, Cmip6Scenario, SynopticNodeWeather,
 };
 use crate::physics::{
-    default_synoptic_nodes_for_region, AeroPhysicsEngine, SeasonPreset, SimulationParams,
+    compute_flight_energetics_audit, default_synoptic_nodes_for_region,
+    format_flight_energetics_csv, format_flight_energetics_json, AeroPhysicsEngine, SeasonPreset,
+    SimulationParams,
 };
 use image::RgbaImage;
 use rayon::prelude::*;
@@ -208,6 +210,10 @@ pub fn try_dispatch_cli() -> Result<CliDispatchOutcome, String> {
             run_cli_compare_corridors(&args[1..])?;
             Ok(CliDispatchOutcome::HandledExit)
         }
+        "energetics" => {
+            run_cli_energetics(&args[1..])?;
+            Ok(CliDispatchOutcome::HandledExit)
+        }
         other => Err(format!(
             "Unknown subcommand '{other}'. Run `aeroflyway --help` for usage."
         )),
@@ -256,6 +262,16 @@ USAGE:
   aeroflyway inspect-wav <PATH> [OPTIONS]    Batch-process a .wav file or recursive folder via STFT
   aeroflyway sync [OPTIONS]                  Headless sync of Open-Meteo, CMIP6, Radar S3, GLO-90 & biodiversity
   aeroflyway compare-corridors [OPTIONS]     Compare migration mortality & Lights-Out curfews across all 5 corridors
+  aeroflyway energetics [OPTIONS]            Pennycuick/Breguet flight energetics & altitude wind-profit audit
+
+ENERGETICS OPTIONS (`aeroflyway energetics`):
+  --region <code>            pacific | central | atlantic | palearctic | east_asia [default: pacific]
+  --doy <f64>                Day of Year (1..365) [default: 272.0]
+  --ssp <code>               baseline | ssp126 | ssp245 | ssp370 | ssp585 [default: baseline]
+  --smoke-pm25 <f64>         Wildfire smoke PM2.5 offset in ug/m^3 [default: 0.0]
+  --json-out <path>          Write structured FlightEnergeticsReport JSON
+  --csv-out <path>           Write guild flight budgets CSV
+  --out-dir <dir>            Output folder when --json-out/--csv-out omitted [default: exports]
 
 RADAR OPTIONS (`aeroflyway radar`):
   --region <code>            pacific | central | atlantic | palearctic | east_asia [default: pacific]
@@ -1427,6 +1443,131 @@ pub fn run_cli_compare_corridors(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_cli_energetics(args: &[String]) -> Result<(), String> {
+    let mut region = FlywayRegion::PacificAmericas;
+    let mut doy = 272.0_f64;
+    let mut ssp = Cmip6Scenario::BaselineHistorical;
+    let mut smoke_pm25 = 0.0_f64;
+    let mut out_dir = PathBuf::from("exports");
+    let mut json_out: Option<PathBuf> = None;
+    let mut csv_out: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--region" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| "Missing value after `--region`".to_string())?;
+                region = FlywayRegion::from_str_code(raw)
+                    .ok_or_else(|| format!("Unknown flyway region '{raw}'"))?;
+            }
+            "--doy" => {
+                i += 1;
+                doy = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value after `--doy`".to_string())?
+                    .parse::<f64>()
+                    .map_err(|_| "Invalid `--doy` numeric value".to_string())?
+                    .clamp(1.0, 365.0);
+            }
+            "--ssp" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| "Missing value after `--ssp`".to_string())?;
+                ssp = Cmip6Scenario::from_str_code(raw)
+                    .ok_or_else(|| format!("Unknown CMIP6 scenario '{raw}'"))?;
+            }
+            "--smoke-pm25" => {
+                i += 1;
+                smoke_pm25 = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value after `--smoke-pm25`".to_string())?
+                    .parse::<f64>()
+                    .map_err(|_| "Invalid `--smoke-pm25` numeric value".to_string())?
+                    .clamp(0.0, 600.0);
+            }
+            "--out-dir" => {
+                i += 1;
+                out_dir = PathBuf::from(
+                    args.get(i).ok_or_else(|| "Missing path after `--out-dir`".to_string())?,
+                );
+            }
+            "--json-out" => {
+                i += 1;
+                json_out = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| "Missing path after `--json-out`".to_string())?,
+                ));
+            }
+            "--csv-out" => {
+                i += 1;
+                csv_out = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| "Missing path after `--csv-out`".to_string())?,
+                ));
+            }
+            "-h" | "--help" => {
+                print_cli_help();
+                return Ok(());
+            }
+            flag => return Err(format!("Unrecognized `energetics` flag '{flag}'")),
+        }
+        i += 1;
+    }
+
+    let wx = default_synoptic_nodes_for_region(region, ssp);
+    let profiles = build_regional_radar_profiles(None, region, &wx, smoke_pm25);
+    let active_prof = profiles
+        .first()
+        .ok_or_else(|| "No regional radar profile available for energetics audit".to_string())?;
+    let report = compute_flight_energetics_audit(region, doy, ssp, smoke_pm25, active_prof);
+
+    let json_path = json_out.unwrap_or_else(|| out_dir.join("aeroflyway_flight_energetics.json"));
+    let csv_path = csv_out.unwrap_or_else(|| out_dir.join("aeroflyway_flight_energetics.csv"));
+
+    if let Some(parent) = json_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("Create JSON parent dir failed: {e}"))?;
+        }
+    }
+    if let Some(parent) = csv_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("Create CSV parent dir failed: {e}"))?;
+        }
+    }
+
+    let json_txt = format_flight_energetics_json(&report)?;
+    let csv_txt = format_flight_energetics_csv(&report);
+    fs::write(&json_path, json_txt).map_err(|e| format!("Write energetics JSON failed: {e}"))?;
+    fs::write(&csv_path, csv_txt).map_err(|e| format!("Write energetics CSV failed: {e}"))?;
+
+    println!(
+        "[AeroFlyway v0.6 Energetics] {} | DOY {:.0} (bearing {:.0} deg) | {} | Smoke {:.0} ug/m^3 | Radar {}",
+        report.region_label,
+        report.doy,
+        report.flyway_bearing_deg,
+        report.cmip6_code,
+        report.smoke_pm25_ugm3,
+        report.station_code
+    );
+    for g in &report.guilds {
+        println!(
+            "  - {:<14} | Still {:.0} km ({:.1}h) -> Opt {:.0} km @ {:.0} m ASL (TW {:+.1} m/s, {:+.1}% profit, refuel {:.1}d)",
+            g.taxon_code,
+            g.still_air_range_km,
+            g.still_air_endurance_hr,
+            g.optimal_range_km,
+            g.optimal_altitude_m_asl,
+            g.optimal_tailwind_mps,
+            g.wind_profit_pct,
+            g.stopover_refuel_days
+        );
+    }
+    println!(
+        "  Wrote JSON -> {} and CSV -> {}",
+        json_path.display(),
+        csv_path.display()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1523,6 +1664,43 @@ mod tests {
         assert!(parsed["stations"][0]["diagnostics"]["vid_birds_per_km2"].as_f64().is_some());
         assert!(parsed["stations"][0]["diagnostics"]["median_height_m_asl"].as_f64().is_some());
         assert!(parsed["stations"][0]["diagnostics"]["rotor_zone_mtr_pct"].as_f64().is_some());
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cli_energetics_writes_json_and_csv_flight_budgets() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "aeroflyway_cli_energetics_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let json_out = tmp_dir.join("energetics.json");
+        let csv_out = tmp_dir.join("energetics.csv");
+        let args = vec![
+            "--region".to_string(),
+            "pacific".to_string(),
+            "--doy".to_string(),
+            "272".to_string(),
+            "--ssp".to_string(),
+            "ssp245".to_string(),
+            "--smoke-pm25".to_string(),
+            "80".to_string(),
+            "--json-out".to_string(),
+            json_out.display().to_string(),
+            "--csv-out".to_string(),
+            csv_out.display().to_string(),
+        ];
+        run_cli_energetics(&args).expect("energetics CLI succeeds");
+        assert!(json_out.exists());
+        assert!(csv_out.exists());
+
+        let json_txt = fs::read_to_string(&json_out).expect("read energetics json");
+        let parsed: serde_json::Value = serde_json::from_str(&json_txt).expect("valid json");
+        assert_eq!(parsed["schema_version"], "aeroflyway_flight_energetics_v1");
+        assert_eq!(parsed["region_code"], "pacific");
+        assert_eq!(parsed["guilds"].as_array().map(|a| a.len()), Some(4));
+        let csv_txt = fs::read_to_string(&csv_out).expect("read energetics csv");
+        assert!(csv_txt.contains("optimal_range_km,wind_profit_pct,stopover_refuel_days"));
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

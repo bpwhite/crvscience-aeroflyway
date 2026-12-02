@@ -33,6 +33,7 @@ use crate::ingest::{
 };
 use crate::map_engine::haversine_km;
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
@@ -1290,4 +1291,392 @@ pub fn default_synoptic_nodes_for_region(
             cmip6_delta_t_c: ssp.canonical_delta_t_c(),
         })
         .collect()
+}
+
+/// Per-altitude Liechti/Kemp wind-profit decomposition along the active migratory bearing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AltitudeWindProfitRow {
+    pub height_m_asl: f64,
+    pub wind_speed_mps: f64,
+    pub tailwind_mps: f64,
+    pub crosswind_mps: f64,
+    pub passerine_ground_speed_mps: f64,
+    pub passerine_wind_profit_mps: f64,
+    pub passerine_range_km: f64,
+}
+
+/// Pennycuick (2008) / Breguet aerodynamic flight energetics & stopover refuel budget for a migratory guild.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaxonFlightBudget {
+    pub guild_label: String,
+    pub taxon_code: String,
+    pub lean_mass_g: f64,
+    pub fuel_load_pct: f64,
+    pub airspeed_mr_mps: f64,
+    pub metabolic_power_w: f64,
+    pub energy_density_kj_per_g: f64,
+    pub still_air_endurance_hr: f64,
+    pub still_air_range_km: f64,
+    pub optimal_altitude_m_asl: f64,
+    pub optimal_tailwind_mps: f64,
+    pub optimal_ground_speed_mps: f64,
+    pub optimal_range_km: f64,
+    pub wind_profit_pct: f64,
+    pub stopover_refuel_days: f64,
+}
+
+/// Complete aerodynamic flight-energetics & altitude wind-profit audit for a flyway corridor and radar column.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FlightEnergeticsReport {
+    pub schema_version: String,
+    pub region_code: String,
+    pub region_label: String,
+    pub doy: f64,
+    pub flyway_bearing_deg: f64,
+    pub cmip6_code: String,
+    pub smoke_pm25_ugm3: f64,
+    pub trophic_mismatch_days: f64,
+    pub station_code: String,
+    pub guilds: Vec<TaxonFlightBudget>,
+    pub altitude_wind_profile: Vec<AltitudeWindProfitRow>,
+}
+
+/// Computes drift-compensated ground speed (m/s) along a desired migratory track given
+/// airspeed `v_air_mps`, along-track tailwind `tailwind_mps`, and perpendicular crosswind `crosswind_mps`.
+pub fn drift_compensated_ground_speed_mps(
+    v_air_mps: f64,
+    tailwind_mps: f64,
+    crosswind_mps: f64,
+) -> f64 {
+    let va = v_air_mps.max(0.5);
+    let perp = crosswind_mps.abs();
+    let forward_air = if perp < va {
+        (va * va - perp * perp).sqrt()
+    } else {
+        // Wind exceeds airspeed: full crabbing cannot cancel lateral drift; retain minimal forward progress
+        0.25 * va
+    };
+    (forward_air + tailwind_mps).max(0.5)
+}
+
+/// Pennycuick-Breguet non-stop flight endurance (hr) and still-air range (km) from lean mass,
+/// fuel fraction (0..1.2 of lean mass), metabolic flight power (W), airspeed (m/s), and
+/// dry-lipid energy density (kJ/g; ~39.0 kJ/g for avian adipose fuel).
+pub fn breguet_still_air_endurance_and_range(
+    lean_mass_g: f64,
+    fuel_fraction_of_lean: f64,
+    metabolic_power_w: f64,
+    airspeed_mr_mps: f64,
+    energy_density_kj_per_g: f64,
+) -> (f64, f64) {
+    let f = fuel_fraction_of_lean.max(0.0);
+    if f <= 0.0 || lean_mass_g <= 0.0 || metabolic_power_w <= 0.0 || airspeed_mr_mps <= 0.0 {
+        return (0.0, 0.0);
+    }
+    // Breguet mass-decay correction: power scales as m^(7/6), so effective fuel mass integrates
+    // with factor ln(1 + f) / f relative to constant-power full-mass burn.
+    let breguet_factor = (1.0 + f).ln() / f;
+    let total_energy_j = lean_mass_g * f * energy_density_kj_per_g.max(1.0) * 1000.0;
+    let endurance_s = (total_energy_j / metabolic_power_w) * breguet_factor;
+    let endurance_hr = endurance_s / 3600.0;
+    let range_km = (airspeed_mr_mps * endurance_s) / 1000.0;
+    (endurance_hr, range_km)
+}
+
+/// Computes Pennycuick / Breguet flight energetics and Liechti/Kemp altitude wind-profit budgets
+/// across migratory passerines, shorebirds, hoary bats, and monarch butterflies for the given
+/// corridor, day of year, climate scenario, smoke PM2.5 load, and vertical radar wind column.
+pub fn compute_flight_energetics_audit(
+    region: FlywayRegion,
+    doy: f64,
+    ssp: Cmip6Scenario,
+    smoke_pm25_ugm3: f64,
+    profile: &VerticalRadarProfile,
+) -> FlightEnergeticsReport {
+    let bearing_deg = annual_flyway_heading_deg(region, doy);
+    let bearing_rad = bearing_deg.to_radians();
+    let tx = bearing_rad.sin(); // East component of desired track
+    let ty = bearing_rad.cos(); // North component of desired track
+    let mismatch_days = compute_trophic_mismatch_days(ssp.canonical_delta_t_c(), smoke_pm25_ugm3);
+    // Wildfire smoke PM2.5 imposes respiratory/navigational drag penalty up to 18%
+    let smoke_penalty = 1.0 - (smoke_pm25_ugm3 / 400.0).clamp(0.0, 0.18);
+
+    struct GuildSpec {
+        label: &'static str,
+        taxon_code: &'static str,
+        lean_mass_g: f64,
+        fuel_fraction: f64,
+        airspeed_mr_mps: f64,
+        power_w: f64,
+        energy_kj_per_g: f64,
+        daily_refuel_pct_of_lean: f64,
+        max_alt_m: f64,
+    }
+
+    let specs = [
+        GuildSpec {
+            label: "Nocturnal Passerine (Swainson's Thrush / Warbler)",
+            taxon_code: "bird_passerine",
+            lean_mass_g: 28.0,
+            fuel_fraction: 0.42,
+            airspeed_mr_mps: 11.2,
+            power_w: 3.10,
+            energy_kj_per_g: 39.0,
+            daily_refuel_pct_of_lean: 7.5,
+            max_alt_m: 3600.0,
+        },
+        GuildSpec {
+            label: "Long-Distance Shorebird (Sandpiper / Godwit)",
+            taxon_code: "bird_shorebird",
+            lean_mass_g: 145.0,
+            fuel_fraction: 0.65,
+            airspeed_mr_mps: 15.8,
+            power_w: 11.4,
+            energy_kj_per_g: 39.0,
+            daily_refuel_pct_of_lean: 6.2,
+            max_alt_m: 4000.0,
+        },
+        GuildSpec {
+            label: "Migratory Tree Bat (Lasiurus cinereus)",
+            taxon_code: "bat",
+            lean_mass_g: 26.0,
+            fuel_fraction: 0.28,
+            airspeed_mr_mps: 9.4,
+            power_w: 2.85,
+            energy_kj_per_g: 38.5,
+            daily_refuel_pct_of_lean: 6.0,
+            max_alt_m: 1400.0,
+        },
+        GuildSpec {
+            label: "Monarch Butterfly (Danaus plexippus)",
+            taxon_code: "butterfly",
+            lean_mass_g: 0.48,
+            fuel_fraction: 0.35,
+            airspeed_mr_mps: 4.8,
+            power_w: 0.042,
+            energy_kj_per_g: 37.5,
+            daily_refuel_pct_of_lean: 9.0,
+            max_alt_m: 1200.0,
+        },
+    ];
+
+    let (pass_endurance_hr, _) = breguet_still_air_endurance_and_range(
+        specs[0].lean_mass_g,
+        specs[0].fuel_fraction,
+        specs[0].power_w,
+        specs[0].airspeed_mr_mps,
+        specs[0].energy_kj_per_g,
+    );
+
+    let mut altitude_wind_profile = Vec::with_capacity(profile.bins.len());
+    for bin in &profile.bins {
+        let ws = bin.u_mps.hypot(bin.v_mps);
+        let tailwind = bin.u_mps * tx + bin.v_mps * ty;
+        let crosswind = bin.u_mps * ty - bin.v_mps * tx;
+        let gs = drift_compensated_ground_speed_mps(specs[0].airspeed_mr_mps, tailwind, crosswind);
+        let wp = gs - specs[0].airspeed_mr_mps;
+        let range_km = gs * pass_endurance_hr * 3.6 * smoke_penalty;
+        altitude_wind_profile.push(AltitudeWindProfitRow {
+            height_m_asl: bin.height_m_asl,
+            wind_speed_mps: ws,
+            tailwind_mps: tailwind,
+            crosswind_mps: crosswind,
+            passerine_ground_speed_mps: gs,
+            passerine_wind_profit_mps: wp,
+            passerine_range_km: range_km,
+        });
+    }
+
+    let mut guilds = Vec::with_capacity(specs.len());
+    for sp in &specs {
+        let (endurance_hr, still_range_km) = breguet_still_air_endurance_and_range(
+            sp.lean_mass_g,
+            sp.fuel_fraction,
+            sp.power_w,
+            sp.airspeed_mr_mps,
+            sp.energy_kj_per_g,
+        );
+        let mut best_alt = 600.0_f64;
+        let mut best_tw = 0.0_f64;
+        let mut best_gs = sp.airspeed_mr_mps;
+        let mut found_bin = false;
+
+        for bin in &profile.bins {
+            if bin.height_m_asl > sp.max_alt_m {
+                continue;
+            }
+            let tw = bin.u_mps * tx + bin.v_mps * ty;
+            let cw = bin.u_mps * ty - bin.v_mps * tx;
+            let gs = drift_compensated_ground_speed_mps(sp.airspeed_mr_mps, tw, cw);
+            if !found_bin || gs > best_gs {
+                found_bin = true;
+                best_alt = bin.height_m_asl;
+                best_tw = tw;
+                best_gs = gs;
+            }
+        }
+
+        let optimal_range_km = best_gs * endurance_hr * 3.6 * smoke_penalty;
+        let wind_profit_pct = if still_range_km > 1e-6 {
+            ((optimal_range_km - still_range_km) / still_range_km) * 100.0
+        } else {
+            0.0
+        };
+        // Climate aridity / trophic mismatch slows stopover refueling rate
+        let aridity_drag = 1.0 + 0.35 * ssp.canonical_aridity_index();
+        let stopover_refuel_days =
+            ((sp.fuel_fraction * 100.0) / sp.daily_refuel_pct_of_lean.max(0.5)) * aridity_drag;
+
+        guilds.push(TaxonFlightBudget {
+            guild_label: sp.label.to_string(),
+            taxon_code: sp.taxon_code.to_string(),
+            lean_mass_g: sp.lean_mass_g,
+            fuel_load_pct: sp.fuel_fraction * 100.0,
+            airspeed_mr_mps: sp.airspeed_mr_mps,
+            metabolic_power_w: sp.power_w,
+            energy_density_kj_per_g: sp.energy_kj_per_g,
+            still_air_endurance_hr: endurance_hr,
+            still_air_range_km: still_range_km,
+            optimal_altitude_m_asl: best_alt,
+            optimal_tailwind_mps: best_tw,
+            optimal_ground_speed_mps: best_gs,
+            optimal_range_km,
+            wind_profit_pct,
+            stopover_refuel_days,
+        });
+    }
+
+    FlightEnergeticsReport {
+        schema_version: "aeroflyway_flight_energetics_v1".to_string(),
+        region_code: region.code().to_string(),
+        region_label: region.label().to_string(),
+        doy,
+        flyway_bearing_deg: bearing_deg,
+        cmip6_code: ssp.code().to_string(),
+        smoke_pm25_ugm3,
+        trophic_mismatch_days: mismatch_days,
+        station_code: profile.station_code.clone(),
+        guilds,
+        altitude_wind_profile,
+    }
+}
+
+/// Formats a `FlightEnergeticsReport` as pretty-printed JSON.
+pub fn format_flight_energetics_json(report: &FlightEnergeticsReport) -> Result<String, String> {
+    serde_json::to_string_pretty(report)
+        .map_err(|e| format!("Serialize flight energetics JSON failed: {e}"))
+}
+
+/// Formats guild flight budgets from a `FlightEnergeticsReport` as RFC 4180 CSV.
+pub fn format_flight_energetics_csv(report: &FlightEnergeticsReport) -> String {
+    let mut out = String::from(
+        "region_code,doy,flyway_bearing_deg,cmip6_code,smoke_pm25_ugm3,station_code,taxon_code,guild_label,lean_mass_g,fuel_load_pct,airspeed_mr_mps,metabolic_power_w,still_air_endurance_hr,still_air_range_km,optimal_altitude_m_asl,optimal_tailwind_mps,optimal_ground_speed_mps,optimal_range_km,wind_profit_pct,stopover_refuel_days\n",
+    );
+    for g in &report.guilds {
+        let escaped_label = format!("\"{}\"", g.guild_label.replace('"', "\"\""));
+        out.push_str(&format!(
+            "{},{:.1},{:.1},{},{:.1},{},{},{},{:.2},{:.1},{:.2},{:.3},{:.2},{:.1},{:.0},{:.2},{:.2},{:.1},{:.2},{:.2}\n",
+            report.region_code,
+            report.doy,
+            report.flyway_bearing_deg,
+            report.cmip6_code,
+            report.smoke_pm25_ugm3,
+            report.station_code,
+            g.taxon_code,
+            escaped_label,
+            g.lean_mass_g,
+            g.fuel_load_pct,
+            g.airspeed_mr_mps,
+            g.metabolic_power_w,
+            g.still_air_endurance_hr,
+            g.still_air_range_km,
+            g.optimal_altitude_m_asl,
+            g.optimal_tailwind_mps,
+            g.optimal_ground_speed_mps,
+            g.optimal_range_km,
+            g.wind_profit_pct,
+            g.stopover_refuel_days,
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod energetics_tests {
+    use super::*;
+    use crate::ingest::RadarAltitudeBin;
+
+    #[test]
+    fn breguet_zero_fuel_gives_zero_range_and_positive_fuel_scales_monotonically() {
+        let (h0, r0) = breguet_still_air_endurance_and_range(28.0, 0.0, 3.1, 11.2, 39.0);
+        assert_eq!(h0, 0.0);
+        assert_eq!(r0, 0.0);
+
+        let (h1, r1) = breguet_still_air_endurance_and_range(28.0, 0.25, 3.1, 11.2, 39.0);
+        let (h2, r2) = breguet_still_air_endurance_and_range(28.0, 0.50, 3.1, 11.2, 39.0);
+        assert!(h1 > 10.0 && h2 > h1);
+        assert!(r1 > 500.0 && r2 > r1);
+    }
+
+    #[test]
+    fn wind_profit_selects_tailwind_altitude_and_beats_headwind() {
+        let bearing = annual_flyway_heading_deg(FlywayRegion::AtlanticAmericas, 272.0);
+        let rad = bearing.to_radians();
+        let tx = rad.sin();
+        let ty = rad.cos();
+
+        let prof = VerticalRadarProfile {
+            station_code: "KDOX".to_string(),
+            station_name: "Dover DE".to_string(),
+            network_label: "NEXRAD".to_string(),
+            lat: 38.82,
+            lon: -75.44,
+            antenna_elev_m: 30.0,
+            observed_at: "2026-09-29T04:00:00Z".to_string(),
+            source_tag: "synthetic-test".to_string(),
+            bins: vec![
+                RadarAltitudeBin {
+                    height_m_asl: 400.0,
+                    bird_density_per_km3: 20.0,
+                    u_mps: -4.0 * tx,
+                    v_mps: -4.0 * ty,
+                    reflectivity_eta: 150.0,
+                    sd_vvp_mps: 3.1,
+                },
+                RadarAltitudeBin {
+                    height_m_asl: 1000.0,
+                    bird_density_per_km3: 45.0,
+                    u_mps: 6.5 * tx,
+                    v_mps: 6.5 * ty,
+                    reflectivity_eta: 320.0,
+                    sd_vvp_mps: 3.4,
+                },
+            ],
+            mtr_birds_km_hr: 1200.0,
+            peak_altitude_m_asl: 1000.0,
+        };
+
+        let report = compute_flight_energetics_audit(
+            FlywayRegion::AtlanticAmericas,
+            272.0,
+            Cmip6Scenario::BaselineHistorical,
+            0.0,
+            &prof,
+        );
+        assert_eq!(report.schema_version, "aeroflyway_flight_energetics_v1");
+        assert_eq!(report.guilds.len(), 4);
+        assert_eq!(report.altitude_wind_profile.len(), 2);
+
+        let pass = &report.guilds[0];
+        assert!((pass.optimal_altitude_m_asl - 1000.0).abs() < 1e-6);
+        assert!(pass.optimal_tailwind_mps > 6.0);
+        assert!(pass.optimal_range_km > pass.still_air_range_km);
+        assert!(pass.wind_profit_pct > 40.0);
+
+        let json = format_flight_energetics_json(&report).expect("json format succeeds");
+        assert!(json.contains("aeroflyway_flight_energetics_v1"));
+        let csv = format_flight_energetics_csv(&report);
+        assert!(csv.contains("bird_passerine"));
+        assert!(csv.contains("wind_profit_pct"));
+    }
 }

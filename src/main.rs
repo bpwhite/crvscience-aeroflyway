@@ -58,9 +58,10 @@ use aeroflyway::ingest::{
 };
 use aeroflyway::map_engine::{BasemapProvider, MapLabelPlacer, MapViewport};
 use aeroflyway::physics::{
-    compute_gpu_scale_factor, compute_lights_out_collision_reduction_pct,
-    default_synoptic_nodes_for_region, effective_skyglow_radiance_nw, AeroPhysicsEngine,
-    SeasonPreset, SimulationParams,
+    compute_flight_energetics_audit, compute_gpu_scale_factor,
+    compute_lights_out_collision_reduction_pct, default_synoptic_nodes_for_region,
+    effective_skyglow_radiance_nw, format_flight_energetics_json, AeroPhysicsEngine, SeasonPreset,
+    SimulationParams,
 };
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -107,6 +108,7 @@ enum PaletteAction {
     ExportActiveCorridorCsv,
     ExportActiveAcousticJson,
     ExportRadarVptsJson,
+    ExportFlightEnergeticsJson,
 }
 
 fn fuzzy_subsequence_score(query: &str, candidate: &str) -> Option<i32> {
@@ -699,6 +701,58 @@ impl AeroFlywayApp {
         }
     }
 
+    fn export_flight_energetics_json_to_dir(&mut self) {
+        let dir = if self.export_dir_input.trim().is_empty() {
+            PathBuf::from("exports")
+        } else {
+            PathBuf::from(self.export_dir_input.trim())
+        };
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.status_line = format!("Flight energetics JSON export error: {err}");
+            return;
+        }
+        let Some(active_prof) = self
+            .engine
+            .radar_profiles
+            .get(self.selected_radar_idx)
+            .or_else(|| self.engine.radar_profiles.first())
+        else {
+            self.status_line = "No active radar profile available for flight energetics export.".to_string();
+            return;
+        };
+        let report = compute_flight_energetics_audit(
+            self.params.region,
+            self.engine.metrics.day_of_year,
+            self.params.cmip6_scenario,
+            self.params.smoke_pm25_offset_ugm3,
+            active_prof,
+        );
+        let out_path = dir.join("aeroflyway_flight_energetics.json");
+        match format_flight_energetics_json(&report) {
+            Ok(txt) => match std::fs::write(&out_path, txt) {
+                Ok(()) => {
+                    if let Some(pass) = report.guilds.first() {
+                        self.status_line = format!(
+                            "Exported Flight Energetics JSON (Passerine opt={:.0} km @ {:.0} m, {:+.1}% wind profit) -> {}",
+                            pass.optimal_range_km,
+                            pass.optimal_altitude_m_asl,
+                            pass.wind_profit_pct,
+                            out_path.display()
+                        );
+                    } else {
+                        self.status_line = format!("Exported Flight Energetics JSON -> {}", out_path.display());
+                    }
+                }
+                Err(err) => {
+                    self.status_line = format!("Flight energetics JSON write error: {err}");
+                }
+            },
+            Err(err) => {
+                self.status_line = format!("Flight energetics JSON serialize error: {err}");
+            }
+        }
+    }
+
     fn execute_palette_action(&mut self, action: PaletteAction) {
         match action {
             PaletteAction::OpenStartupHub => {
@@ -855,6 +909,9 @@ impl AeroFlywayApp {
             PaletteAction::ExportRadarVptsJson => {
                 self.export_radar_vpts_json_to_dir();
             }
+            PaletteAction::ExportFlightEnergeticsJson => {
+                self.export_flight_energetics_json_to_dir();
+            }
         }
     }
 
@@ -887,6 +944,7 @@ impl AeroFlywayApp {
             ("Export: Active Corridor CSV Bundle", "Exports", PaletteAction::ExportActiveCorridorCsv),
             ("Export: Active STFT Bioacoustic Telemetry JSON", "Exports", PaletteAction::ExportActiveAcousticJson),
             ("Export: Active Radar VPTS Column Diagnostics JSON", "Exports", PaletteAction::ExportRadarVptsJson),
+            ("Export: Pennycuick/Breguet Flight Energetics & Wind-Profit JSON", "Exports", PaletteAction::ExportFlightEnergeticsJson),
         ]
     }
 
@@ -2815,6 +2873,32 @@ impl AeroFlywayApp {
             .monospace()
             .color(Color32::from_rgb(165, 243, 252)),
         );
+
+        let energ = compute_flight_energetics_audit(
+            self.params.region,
+            self.engine.metrics.day_of_year,
+            self.params.cmip6_scenario,
+            self.params.smoke_pm25_offset_ugm3,
+            active_prof,
+        );
+        if let (Some(pass), Some(bat)) = (energ.guilds.first(), energ.guilds.get(2)) {
+            ui.small(
+                RichText::new(format!(
+                    "Breguet Flight Energetics (bearing {:.0}°): Passerine opt {:.0} km @ {:.0} m ASL (TW {:+.1} m/s, {:+.1}% profit, refuel {:.1}d) | Tree Bat opt {:.0} km @ {:.0} m ASL ({:+.1}% profit)",
+                    energ.flyway_bearing_deg,
+                    pass.optimal_range_km,
+                    pass.optimal_altitude_m_asl,
+                    pass.optimal_tailwind_mps,
+                    pass.wind_profit_pct,
+                    pass.stopover_refuel_days,
+                    bat.optimal_range_km,
+                    bat.optimal_altitude_m_asl,
+                    bat.wind_profit_pct,
+                ))
+                .monospace()
+                .color(Color32::from_rgb(167, 243, 208)),
+            );
+        }
 
         let avail = ui.available_size();
         let (outer, resp) = ui.allocate_exact_size(avail, Sense::hover());
