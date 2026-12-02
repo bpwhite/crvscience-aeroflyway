@@ -23,7 +23,7 @@ Pure-Rust desktop aeroecology GIS (`#![forbid(unsafe_code)]` library core, `#![d
   - Computes Pennycuick/Breguet aerodynamic flight-energetics & Liechti/Kemp altitude wind-profit budgets (`compute_flight_energetics_audit`) across nocturnal passerines, shorebirds, migratory tree bats, and monarch butterflies, exposed via `aeroflyway energetics`, the Radar VPTS dock strip, and `Ctrl+K` (`aeroflyway_flight_energetics.json`).
 - **WAV/GUANO STFT Bioacoustics, Ecoacoustic Indices & Pieretti Power ACI (`src/acoustics.rs`, `src/cli.rs`)**:
   - Decodes 8/16/24/32-bit PCM & 32-bit IEEE float `.wav` files with embedded GUANO coordinates, computes power-based (`mag^2`) Pieretti Acoustic Complexity Index across all frames including the final frame, normalized Shannon Spectral Entropy (`H_f`), Boelman Bioacoustic Index (`BAI`), and Normalized Difference Soundscape Index (`NDSI`), and retains short (`~2 ms`) ultrasonic bat echolocation pulses on multi-second recordings via overlapping analysis hops and max-hold display aggregation.
-  - Supports `--json-out <path>` in `inspect-wav` and `Ctrl+K` STFT JSON export (`aeroflyway_stft_acoustics.json`) with per-pulse frequency/duration telemetry.
+  - Computes pulse cadence & inter-pulse interval (`IPI`) kinematics, bat terminal feeding-buzz detection, and **ISO 9613-1:1993** atmospheric ultrasonic/avian absorption & effective detection range (`analyze_pulse_cadence`, `iso9613_absorption_db_per_m`, `effective_detection_range_m`), surfaced in the WAV STFT dock, `inspect-wav` CSV/JSON (`--json-out`), and `Ctrl+K` STFT JSON export (`aeroflyway_stft_acoustics.json`).
 - **2.5D Oblique & Cross-Sectional Rendering (`src/shaders/map_render.wgsl`, `src/shaders/transect_render.wgsl`, `src/main.rs`)**:
   - Computes normalized perspective clip-space depth (`clip_pos.z`), ground shadow ellipses and vertical altitude drop-lines (`draw(0..18, 0..N)`), `4x4`-subdivided tilted basemap tiles with horizon fade, X-axis distance ticks (`0..total_km`), and viewport aspect-corrected circular transect sprites.
 
@@ -93,7 +93,7 @@ cargo run --release -- sync --region pacific --ssp ssp245 --warmup-hours 12 \
 
 ## Validation Suite & Empirical Metrics
 
-Run the full unit and headless integration validation suite (`31` tests across `src/lib.rs`, `src/main.rs`, and `tests/headless_validation.rs`):
+Run the full unit and headless integration validation suite (`33` tests across `src/lib.rs`, `src/main.rs`, and `tests/headless_validation.rs`):
 
 ```bash
 cargo test --all-targets

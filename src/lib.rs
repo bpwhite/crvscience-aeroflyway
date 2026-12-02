@@ -25,6 +25,10 @@ pub mod ingest;
 pub mod map_engine;
 pub mod physics;
 
+pub use acoustics::{
+    analyze_pulse_cadence, effective_detection_range_m, iso9613_absorption_db_per_m,
+    AcousticCadenceAudit,
+};
 pub use export::{
     evaluate_multi_corridor_lights_out_summary, export_multi_corridor_lights_out_summary,
     format_multi_corridor_lights_out_csv, CorridorLightsOutInterventionRow,

@@ -23,7 +23,10 @@
 //! - `aeroflyway inspect-wav`        : Recursive Rayon batch WAV STFT processor + PNG & SQLite pinning
 //! - `aeroflyway sync`               : Headless Open-Meteo + CMIP6 + CAMS + Radar S3 + GLO-90 + biodiversity sync
 
-use crate::acoustics::{compute_stft_spectrogram, load_wav_file, AcousticTelemetryEntry, CallPulse};
+use crate::acoustics::{
+    analyze_pulse_cadence, compute_stft_spectrogram, load_wav_file, AcousticCadenceAudit,
+    AcousticTelemetryEntry, CallPulse,
+};
 use crate::basemap::{
     landmarks_for_region, radar_stations_for_region, seed_milkweed_patches_for_region,
     seed_wind_turbines_for_region, skyglow_domes_for_region, FlywayRegion, MilkweedPatch, Taxon,
@@ -124,6 +127,7 @@ struct WavBatchRow {
     taxon: Taxon,
     guild_label: String,
     scientific_hint: String,
+    cadence: AcousticCadenceAudit,
     png_saved: Option<String>,
 }
 
@@ -966,6 +970,7 @@ fn run_cli_inspect_wav(args: &[String]) -> Result<(), String> {
                 None
             };
 
+            let cadence = analyze_pulse_cadence(&spec, 15.0, 65.0);
             Ok(WavBatchRow {
                 file_path: wav_path.display().to_string(),
                 sample_rate_khz: rec.sample_rate_hz as f64 / 1000.0,
@@ -988,6 +993,7 @@ fn run_cli_inspect_wav(args: &[String]) -> Result<(), String> {
                 taxon: spec.classified_taxon,
                 guild_label: spec.guild_label,
                 scientific_hint: spec.scientific_hint,
+                cadence,
                 png_saved,
             })
         })
@@ -996,14 +1002,14 @@ fn run_cli_inspect_wav(args: &[String]) -> Result<(), String> {
     fs::create_dir_all(&out_dir).map_err(|e| format!("Create out-dir error: {e}"))?;
     let csv_out_path = out_dir.join("batch_wav_acoustics.csv");
     let mut csv_txt = String::from(
-        "file_path,sample_rate_khz,duration_ms,pulses,fc_khz,fmin_khz,fmax_khz,mean_dur_ms,aci_index,shannon_spectral_entropy,bioacoustic_index_bai,ndsi_index,lat,lon,has_guano_gps,taxon,guild_label,scientific_hint\n",
+        "file_path,sample_rate_khz,duration_ms,pulses,fc_khz,fmin_khz,fmax_khz,mean_dur_ms,aci_index,shannon_spectral_entropy,bioacoustic_index_bai,ndsi_index,median_ipi_ms,call_rate_hz,duty_cycle_pct,feeding_buzz,cadence_regime,iso9613_alpha_db_per_m,det_range_m,lat,lon,has_guano_gps,taxon,guild_label,scientific_hint\n",
     );
 
     let mut json_entries: Vec<AcousticTelemetryEntry> = Vec::new();
     let mut db_obs = Vec::new();
     println!(
-        "{:<34} {:>7} {:>6} {:>8} {:>8} {:>6} {:>7} {:<26}",
-        "File", "SR(kHz)", "Pulses", "Fc(kHz)", "ACI", "Hf", "NDSI", "Classified Guild"
+        "{:<32} {:>7} {:>6} {:>7} {:>7} {:>6} {:>7} {:>7} {:<24}",
+        "File", "SR(kHz)", "Pulses", "Fc(kHz)", "IPI(ms)", "Range(m)", "NDSI", "Buzz", "Classified Guild"
     );
 
     for (idx, item) in results.into_iter().enumerate() {
@@ -1014,19 +1020,20 @@ fn run_cli_inspect_wav(args: &[String]) -> Result<(), String> {
                     .and_then(|s| s.to_str())
                     .unwrap_or(&row.file_path);
                 println!(
-                    "{:<34} {:>7.1} {:>6} {:>8.2} {:>8.1} {:>6.3} {:>+7.3} {:<26}",
+                    "{:<32} {:>7.1} {:>6} {:>7.2} {:>7.1} {:>8.1} {:>+7.3} {:>5} {:<24}",
                     short_name,
                     row.sample_rate_khz,
                     row.pulses,
                     row.fc_khz,
-                    row.aci_index,
-                    row.shannon_spectral_entropy,
+                    row.cadence.median_ipi_ms,
+                    row.cadence.effective_detection_range_m,
                     row.ndsi_index,
+                    if row.cadence.feeding_buzz_detected { "YES" } else { "no" },
                     row.guild_label,
                 );
 
                 csv_txt.push_str(&format!(
-                    "\"{}\",{:.1},{:.1},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.4},{:.2},{:.4},{:.5},{:.5},{},{},\"{}\",\"{}\"\n",
+                    "\"{}\",{:.1},{:.1},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.4},{:.2},{:.4},{:.2},{:.2},{:.2},{},\"{}\",{:.4},{:.1},{:.5},{:.5},{},{},\"{}\",\"{}\"\n",
                     row.file_path.replace('"', "\"\""),
                     row.sample_rate_khz,
                     row.duration_ms,
@@ -1039,6 +1046,13 @@ fn run_cli_inspect_wav(args: &[String]) -> Result<(), String> {
                     row.shannon_spectral_entropy,
                     row.bioacoustic_index_bai,
                     row.ndsi_index,
+                    row.cadence.median_ipi_ms,
+                    row.cadence.call_rate_hz,
+                    row.cadence.duty_cycle_pct,
+                    row.cadence.feeding_buzz_detected,
+                    row.cadence.cadence_regime.replace('"', "\"\""),
+                    row.cadence.iso9613_alpha_db_per_m,
+                    row.cadence.effective_detection_range_m,
                     row.lat,
                     row.lon,
                     row.has_guano_gps,
@@ -1068,6 +1082,7 @@ fn run_cli_inspect_wav(args: &[String]) -> Result<(), String> {
                     taxon: row.taxon.code().to_string(),
                     guild_label: row.guild_label.clone(),
                     scientific_hint: row.scientific_hint.clone(),
+                    cadence: row.cadence,
                     pulses: row.pulse_list,
                 });
 

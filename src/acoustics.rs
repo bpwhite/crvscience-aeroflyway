@@ -77,6 +77,224 @@ pub struct CallPulse {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AcousticCadenceAudit {
+    pub ipi_count: usize,
+    pub min_ipi_ms: f64,
+    pub median_ipi_ms: f64,
+    pub mean_ipi_ms: f64,
+    pub ipi_cv: f64,
+    pub call_rate_hz: f64,
+    pub duty_cycle_pct: f64,
+    pub mean_bandwidth_khz: f64,
+    pub mean_sweep_rate_khz_per_ms: f64,
+    pub feeding_buzz_detected: bool,
+    pub buzz_pulse_run_max: usize,
+    pub cadence_regime: String,
+    pub iso9613_alpha_db_per_m: f64,
+    pub effective_detection_range_m: f64,
+}
+
+/// ISO 9613-1:1993 atmospheric acoustic absorption coefficient `alpha` (dB/m) at frequency `freq_hz`,
+/// ambient temperature `temp_c` (°C), relative humidity `rel_humidity_pct` (%), and barometric
+/// pressure `pressure_kpa` (kPa, standard sea level = 101.325 kPa).
+pub fn iso9613_absorption_db_per_m(
+    freq_hz: f64,
+    temp_c: f64,
+    rel_humidity_pct: f64,
+    pressure_kpa: f64,
+) -> f64 {
+    if !freq_hz.is_finite() || freq_hz <= 0.0 {
+        return 0.0;
+    }
+    let t_k = (temp_c.clamp(-40.0, 55.0)) + 273.15;
+    let t_ref = 293.15_f64;
+    let t_01 = 273.16_f64;
+    let p_r = (pressure_kpa.clamp(50.0, 110.0)) / 101.325;
+    let t_rel = t_k / t_ref;
+    let rh = rel_humidity_pct.clamp(1.0, 100.0);
+
+    // Saturation vapor pressure ratio (ISO 9613-1 Eq. B.2)
+    let c_sat = -6.8346 * (t_01 / t_k).powf(1.261) + 4.6151;
+    let p_sat_ratio = 10.0_f64.powf(c_sat);
+    let h_molar = rh * p_sat_ratio / p_r;
+
+    // Oxygen and nitrogen vibrational relaxation frequencies (Hz)
+    let f_ro = p_r * (24.0 + 4.04e4 * h_molar * (0.02 + h_molar) / (0.391 + h_molar));
+    let f_rn = p_r
+        * t_rel.powf(-0.5)
+        * (9.0 + 280.0 * h_molar * (-4.170 * (t_rel.powf(-1.0 / 3.0) - 1.0)).exp());
+
+    let f2 = freq_hz * freq_hz;
+    let term_classical = 1.84e-11 * (1.0 / p_r) * t_rel.sqrt();
+    let term_o2 =
+        0.01275 * (-2239.1 / t_k).exp() / (f_ro + f2 / f_ro);
+    let term_n2 =
+        0.1068 * (-3352.0 / t_k).exp() / (f_rn + f2 / f_rn);
+    let alpha = 8.686 * f2 * (term_classical + t_rel.powf(-2.5) * (term_o2 + term_n2));
+    if alpha.is_finite() {
+        alpha.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Estimates effective acoustic detection radius (m) under spherical spreading plus ISO 9613-1
+/// atmospheric absorption: `20 log10(r) + alpha * (r - 1) = source_spl_db_at_1m - detector_threshold_db`.
+pub fn effective_detection_range_m(
+    freq_khz: f64,
+    source_spl_db_at_1m: f64,
+    detector_threshold_db: f64,
+    temp_c: f64,
+    rel_humidity_pct: f64,
+) -> f64 {
+    let budget_db = (source_spl_db_at_1m - detector_threshold_db).max(0.0);
+    if budget_db <= 0.0 || !freq_khz.is_finite() || freq_khz <= 0.0 {
+        return 1.0;
+    }
+    let alpha = iso9613_absorption_db_per_m(freq_khz * 1000.0, temp_c, rel_humidity_pct, 101.325);
+    let mut lo = 1.0_f64;
+    let mut hi = 5000.0_f64;
+    for _ in 0..48 {
+        let mid = 0.5 * (lo + hi);
+        let loss = 20.0 * mid.log10() + alpha * (mid - 1.0);
+        if loss < budget_db {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Analyzes call-pulse cadence, inter-pulse intervals (IPI), FM sweep kinematics, foraging feeding-buzz
+/// trains, and ISO 9613-1 ultrasonic/avian effective detection range for a computed STFT spectrogram.
+pub fn analyze_pulse_cadence(
+    spec: &SpectrogramResult,
+    temp_c: f64,
+    rel_humidity_pct: f64,
+) -> AcousticCadenceAudit {
+    let fc_khz = spec.characteristic_freq_khz.max(0.5);
+    let alpha = iso9613_absorption_db_per_m(fc_khz * 1000.0, temp_c, rel_humidity_pct, 101.325);
+    let (source_spl, det_thresh) = match spec.classified_taxon {
+        Taxon::Bat => (110.0_f64, 30.0_f64),
+        Taxon::Bird => (78.0_f64, 24.0_f64),
+        Taxon::Butterfly => (60.0_f64, 24.0_f64),
+    };
+    let det_range_m =
+        effective_detection_range_m(fc_khz, source_spl, det_thresh, temp_c, rel_humidity_pct);
+
+    if spec.pulses.is_empty() {
+        return AcousticCadenceAudit {
+            ipi_count: 0,
+            min_ipi_ms: 0.0,
+            median_ipi_ms: 0.0,
+            mean_ipi_ms: 0.0,
+            ipi_cv: 0.0,
+            call_rate_hz: 0.0,
+            duty_cycle_pct: 0.0,
+            mean_bandwidth_khz: 0.0,
+            mean_sweep_rate_khz_per_ms: 0.0,
+            feeding_buzz_detected: false,
+            buzz_pulse_run_max: 0,
+            cadence_regime: "Silent / No Pulses".to_string(),
+            iso9613_alpha_db_per_m: alpha,
+            effective_detection_range_m: det_range_m,
+        };
+    }
+
+    let mut sorted = spec.pulses.clone();
+    sorted.sort_by(|a, b| a.start_ms.total_cmp(&b.start_ms));
+
+    let total_dur_ms: f64 = sorted.iter().map(|p| p.duration_ms.max(0.0)).sum();
+    let span_ms = spec.duration_ms.max(1.0);
+    let duty_cycle_pct = ((total_dur_ms / span_ms) * 100.0).clamp(0.0, 100.0);
+    let call_rate_hz = (sorted.len() as f64) / (span_ms / 1000.0);
+
+    let mean_bandwidth_khz = sorted
+        .iter()
+        .map(|p| (p.f_max_khz - p.f_min_khz).max(0.0))
+        .sum::<f64>()
+        / (sorted.len() as f64);
+    let mean_sweep_rate_khz_per_ms = sorted
+        .iter()
+        .map(|p| (p.f_max_khz - p.f_min_khz).max(0.0) / p.duration_ms.max(0.25))
+        .sum::<f64>()
+        / (sorted.len() as f64);
+
+    let mut ipis: Vec<f64> = sorted
+        .windows(2)
+        .map(|w| (w[1].start_ms - w[0].start_ms).max(0.0))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+
+    let mut cur_buzz_run = 0usize;
+    let mut max_buzz_run = 0usize;
+    for (idx, &ipi) in ipis.iter().enumerate() {
+        let short_pulse = sorted[idx + 1].duration_ms <= 8.0;
+        if spec.classified_taxon == Taxon::Bat && ipi <= 22.0 && short_pulse {
+            cur_buzz_run += 1;
+            max_buzz_run = max_buzz_run.max(cur_buzz_run);
+        } else {
+            cur_buzz_run = 0;
+        }
+    }
+    let feeding_buzz_detected = max_buzz_run >= 2;
+
+    let (min_ipi_ms, median_ipi_ms, mean_ipi_ms, ipi_cv) = if ipis.is_empty() {
+        (0.0, 0.0, 0.0, 0.0)
+    } else {
+        ipis.sort_by(|a, b| a.total_cmp(b));
+        let min_v = ipis[0];
+        let med_v = if ipis.len() % 2 == 1 {
+            ipis[ipis.len() / 2]
+        } else {
+            0.5 * (ipis[ipis.len() / 2 - 1] + ipis[ipis.len() / 2])
+        };
+        let mean_v = ipis.iter().sum::<f64>() / (ipis.len() as f64);
+        let var_v = ipis
+            .iter()
+            .map(|x| (x - mean_v).powi(2))
+            .sum::<f64>()
+            / (ipis.len() as f64);
+        let cv = if mean_v > 1e-6 {
+            var_v.sqrt() / mean_v
+        } else {
+            0.0
+        };
+        (min_v, med_v, mean_v, cv)
+    };
+
+    let cadence_regime = if feeding_buzz_detected {
+        "Bat Terminal Feeding Buzz".to_string()
+    } else if spec.classified_taxon == Taxon::Bat && !ipis.is_empty() && median_ipi_ms <= 65.0 {
+        "Bat Approach / Clutter Phase".to_string()
+    } else if spec.classified_taxon == Taxon::Bat {
+        "Bat Search / Commuting Phase".to_string()
+    } else if sorted.len() >= 2 && median_ipi_ms <= 300.0 {
+        "Dense Avian NFC Flock Bout".to_string()
+    } else {
+        "Isolated Nocturnal Flight Call".to_string()
+    };
+
+    AcousticCadenceAudit {
+        ipi_count: ipis.len(),
+        min_ipi_ms,
+        median_ipi_ms,
+        mean_ipi_ms,
+        ipi_cv,
+        call_rate_hz,
+        duty_cycle_pct,
+        mean_bandwidth_khz,
+        mean_sweep_rate_khz_per_ms,
+        feeding_buzz_detected,
+        buzz_pulse_run_max: max_buzz_run,
+        cadence_regime,
+        iso9613_alpha_db_per_m: alpha,
+        effective_detection_range_m: det_range_m,
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AcousticTelemetryEntry {
     pub file_path: String,
     pub sample_rate_khz: f64,
@@ -98,6 +316,7 @@ pub struct AcousticTelemetryEntry {
     pub taxon: String,
     pub guild_label: String,
     pub scientific_hint: String,
+    pub cadence: AcousticCadenceAudit,
     pub pulses: Vec<CallPulse>,
 }
 
@@ -214,6 +433,7 @@ impl SpectrogramResult {
         lon: f64,
         has_guano_gps: bool,
     ) -> AcousticTelemetryEntry {
+        let cadence = analyze_pulse_cadence(self, 15.0, 65.0);
         AcousticTelemetryEntry {
             file_path: file_path.into(),
             sample_rate_khz: self.sample_rate_hz as f64 / 1000.0,
@@ -235,6 +455,7 @@ impl SpectrogramResult {
             taxon: self.classified_taxon.code().to_string(),
             guild_label: self.guild_label.clone(),
             scientific_hint: self.scientific_hint.clone(),
+            cadence,
             pulses: self.pulses.clone(),
         }
     }
@@ -1102,6 +1323,47 @@ mod tests {
             "Broadband noise entropy ({:.3}) should exceed pure tone ({:.3})",
             spec_noise.shannon_spectral_entropy,
             spec_anthro.shannon_spectral_entropy
+        );
+    }
+
+    #[test]
+    fn iso9613_attenuation_increases_with_frequency_and_bounds_detection_range() {
+        let a_4khz = iso9613_absorption_db_per_m(4_000.0, 15.0, 65.0, 101.325);
+        let a_25khz = iso9613_absorption_db_per_m(25_000.0, 15.0, 65.0, 101.325);
+        let a_50khz = iso9613_absorption_db_per_m(50_000.0, 15.0, 65.0, 101.325);
+        assert!(a_4khz > 0.005 && a_4khz < 0.08, "4 kHz alpha={a_4khz}");
+        assert!(a_25khz > a_4khz * 10.0, "25 kHz alpha={a_25khz} vs 4 kHz={a_4khz}");
+        assert!(a_50khz > a_25khz * 1.8, "50 kHz alpha={a_50khz} vs 25 kHz={a_25khz}");
+
+        let r_25 = effective_detection_range_m(25.0, 110.0, 30.0, 15.0, 65.0);
+        let r_50 = effective_detection_range_m(50.0, 110.0, 30.0, 15.0, 65.0);
+        assert!(r_25 > r_50 && r_50 > 5.0 && r_25 < 250.0, "r_25={r_25}, r_50={r_50}");
+    }
+
+    #[test]
+    fn cadence_audit_detects_myotis_feeding_buzz_and_separates_avian_nfc() {
+        let myotis = synthesize_preset_recording(SynthPreset::MyotisBuzzUltrasonic250k);
+        let spec_myotis = compute_stft_spectrogram(&myotis, 1024);
+        let cad_myotis = analyze_pulse_cadence(&spec_myotis, 15.0, 65.0);
+        assert!(
+            cad_myotis.feeding_buzz_detected,
+            "Expected feeding buzz on Myotis preset, got regime='{}', min_ipi={:.2} ms, run={}",
+            cad_myotis.cadence_regime,
+            cad_myotis.min_ipi_ms,
+            cad_myotis.buzz_pulse_run_max
+        );
+        assert!(cad_myotis.iso9613_alpha_db_per_m > 0.5);
+        assert!(cad_myotis.effective_detection_range_m > 5.0);
+
+        let passerine = synthesize_preset_recording(SynthPreset::PasserineNfcDuet48k);
+        let spec_bird = compute_stft_spectrogram(&passerine, 1024);
+        let cad_bird = analyze_pulse_cadence(&spec_bird, 15.0, 65.0);
+        assert!(!cad_bird.feeding_buzz_detected);
+        assert!(
+            cad_bird.effective_detection_range_m > cad_myotis.effective_detection_range_m,
+            "4 kHz avian NFC range ({:.1} m) should exceed ultrasonic Myotis range ({:.1} m)",
+            cad_bird.effective_detection_range_m,
+            cad_myotis.effective_detection_range_m
         );
     }
 }

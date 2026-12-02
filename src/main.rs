@@ -889,10 +889,12 @@ impl AeroFlywayApp {
                         Ok(txt) => match std::fs::write(&out_path, txt) {
                             Ok(()) => {
                                 self.status_line = format!(
-                                    "Exported STFT ecoacoustic JSON (Hf={:.3}, BAI={:.1}, NDSI={:+.3}) -> {}",
+                                    "Exported STFT ecoacoustic & cadence JSON (Hf={:.3}, BAI={:.1}, NDSI={:+.3}, IPI={:.1} ms, ISO9613={:.1} m) -> {}",
                                     entry.shannon_spectral_entropy,
                                     entry.bioacoustic_index_bai,
                                     entry.ndsi_index,
+                                    entry.cadence.median_ipi_ms,
+                                    entry.cadence.effective_detection_range_m,
                                     out_path.display()
                                 );
                             }
@@ -3225,8 +3227,13 @@ impl AeroFlywayApp {
             self.pin_current_acoustic_detection();
         }
 
+        let cadence = aeroflyway::acoustics::analyze_pulse_cadence(
+            &self.acoustics.spectrogram,
+            15.0 + self.params.temp_offset_c,
+            65.0,
+        );
         let spec_meta = format!(
-            "File: {} ({:.1} kHz, {:.0} ms, {} pulses)  |  Guild: {} ({})  |  Fc: {:.1} kHz  |  ACI: {:.1}  |  Hf: {:.3}  |  BAI: {:.1}  |  NDSI: {:+.3}",
+            "File: {} ({:.1} kHz, {:.0} ms, {} pulses)  |  Guild: {} ({})  |  Fc: {:.1} kHz  |  ACI: {:.1}  |  Hf: {:.3}  |  BAI: {:.1}  |  NDSI: {:+.3}  |  IPI: {:.1} ms ({})  |  ISO 9613-1 Range: {:.1} m",
             self.acoustics.recording.source_label,
             self.acoustics.recording.sample_rate_hz as f64 / 1000.0,
             self.acoustics.spectrogram.duration_ms,
@@ -3238,6 +3245,9 @@ impl AeroFlywayApp {
             self.acoustics.spectrogram.shannon_spectral_entropy,
             self.acoustics.spectrogram.bioacoustic_index_bai,
             self.acoustics.spectrogram.ndsi_index,
+            cadence.median_ipi_ms,
+            cadence.cadence_regime,
+            cadence.effective_detection_range_m,
         );
         ui.small(
             RichText::new(spec_meta)
