@@ -58,10 +58,10 @@ use aeroflyway::ingest::{
 };
 use aeroflyway::map_engine::{BasemapProvider, MapLabelPlacer, MapViewport};
 use aeroflyway::physics::{
-    compute_flight_energetics_audit, compute_gpu_scale_factor,
+    compute_curtailment_pareto_audit, compute_flight_energetics_audit, compute_gpu_scale_factor,
     compute_lights_out_collision_reduction_pct, default_synoptic_nodes_for_region,
-    effective_skyglow_radiance_nw, format_flight_energetics_json, AeroPhysicsEngine, SeasonPreset,
-    SimulationParams,
+    effective_skyglow_radiance_nw, format_curtailment_pareto_csv, format_curtailment_pareto_json,
+    format_flight_energetics_json, AeroPhysicsEngine, SeasonPreset, SimulationParams,
 };
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -109,6 +109,8 @@ enum PaletteAction {
     ExportActiveAcousticJson,
     ExportRadarVptsJson,
     ExportFlightEnergeticsJson,
+    ExportCurtailmentParetoJson,
+    ExportCurtailmentParetoCsv,
 }
 
 fn fuzzy_subsequence_score(query: &str, candidate: &str) -> Option<i32> {
@@ -753,6 +755,52 @@ impl AeroFlywayApp {
         }
     }
 
+    fn export_curtailment_pareto_to_dir(&mut self, as_csv: bool) {
+        let dir = if self.export_dir_input.trim().is_empty() {
+            PathBuf::from("exports")
+        } else {
+            PathBuf::from(self.export_dir_input.trim())
+        };
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.status_line = format!("Curtailment Pareto export error: {err}");
+            return;
+        }
+        let report = compute_curtailment_pareto_audit(
+            self.params.region,
+            self.engine.metrics.day_of_year,
+            7.2,
+            16.0 + self.params.temp_offset_c,
+        );
+        let (out_path, payload) = if as_csv {
+            (
+                dir.join("aeroflyway_curtailment_pareto.csv"),
+                Ok(format_curtailment_pareto_csv(&report)),
+            )
+        } else {
+            (
+                dir.join("aeroflyway_curtailment_pareto.json"),
+                format_curtailment_pareto_json(&report),
+            )
+        };
+        match payload.and_then(|txt| {
+            std::fs::write(&out_path, txt).map_err(|e| format!("write error: {e}"))
+        }) {
+            Ok(()) => {
+                self.status_line = format!(
+                    "Exported Curtailment Pareto {} (Knee {:.1} m/s: -{:.1}% bat strikes, -{:.2}% AEP) -> {}",
+                    if as_csv { "CSV" } else { "JSON" },
+                    report.recommended_cut_in_mps,
+                    report.recommended_bat_reduction_pct,
+                    report.recommended_aep_loss_pct,
+                    out_path.display()
+                );
+            }
+            Err(err) => {
+                self.status_line = format!("Curtailment Pareto export failed: {err}");
+            }
+        }
+    }
+
     fn execute_palette_action(&mut self, action: PaletteAction) {
         match action {
             PaletteAction::OpenStartupHub => {
@@ -914,6 +962,12 @@ impl AeroFlywayApp {
             PaletteAction::ExportFlightEnergeticsJson => {
                 self.export_flight_energetics_json_to_dir();
             }
+            PaletteAction::ExportCurtailmentParetoJson => {
+                self.export_curtailment_pareto_to_dir(false);
+            }
+            PaletteAction::ExportCurtailmentParetoCsv => {
+                self.export_curtailment_pareto_to_dir(true);
+            }
         }
     }
 
@@ -947,6 +1001,8 @@ impl AeroFlywayApp {
             ("Export: Active STFT Bioacoustic Telemetry JSON", "Exports", PaletteAction::ExportActiveAcousticJson),
             ("Export: Active Radar VPTS Column Diagnostics JSON", "Exports", PaletteAction::ExportRadarVptsJson),
             ("Export: Pennycuick/Breguet Flight Energetics & Wind-Profit JSON", "Exports", PaletteAction::ExportFlightEnergeticsJson),
+            ("Export: Wind-Turbine Smart Curtailment Pareto Frontier JSON", "Exports", PaletteAction::ExportCurtailmentParetoJson),
+            ("Export: Wind-Turbine Smart Curtailment Pareto Frontier CSV", "Exports", PaletteAction::ExportCurtailmentParetoCsv),
         ]
     }
 

@@ -1601,6 +1601,251 @@ pub fn format_flight_energetics_csv(report: &FlightEnergeticsReport) -> String {
     out
 }
 
+/// Single cut-in wind-speed threshold evaluation along the wind-turbine smart curtailment
+/// Pareto frontier (Arnett et al. 2011 / Baerwald et al. 2009 + IEC Class II power curve).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CurtailmentSweepPoint {
+    pub cut_in_mps: f64,
+    pub bat_fatality_reduction_pct: f64,
+    pub avian_risk_reduction_pct: f64,
+    pub aep_loss_pct: f64,
+    pub curtailed_night_hours_pct: f64,
+    pub active_generation_mwh_per_mw_yr: f64,
+    pub lost_generation_mwh_per_mw_yr: f64,
+    pub fatality_reduction_per_pct_aep_loss: f64,
+    pub is_pareto_knee: bool,
+}
+
+/// Complete Wind-Turbine Smart Curtailment & AEP-vs-Fatality Pareto Frontier report
+/// for a flyway corridor, hub-height Rayleigh wind regime, and nocturnal temperature.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CurtailmentParetoReport {
+    pub schema_version: String,
+    pub region_code: String,
+    pub region_label: String,
+    pub doy: f64,
+    pub mean_hub_wind_mps: f64,
+    pub night_temp_c: f64,
+    pub migration_season_fraction: f64,
+    pub rated_wind_mps: f64,
+    pub cut_out_mps: f64,
+    pub baseline_aep_mwh_per_mw_yr: f64,
+    pub recommended_cut_in_mps: f64,
+    pub recommended_bat_reduction_pct: f64,
+    pub recommended_aep_loss_pct: f64,
+    pub sweep: Vec<CurtailmentSweepPoint>,
+}
+
+/// Rayleigh probability density function for hub-height wind speed `v >= 0` (m/s)
+/// parameterized by mean wind speed `mean_v_mps > 0`.
+pub fn rayleigh_wind_pdf(v_mps: f64, mean_v_mps: f64) -> f64 {
+    if v_mps < 0.0 || mean_v_mps <= 0.0 {
+        return 0.0;
+    }
+    let m2 = mean_v_mps * mean_v_mps;
+    let coeff = std::f64::consts::FRAC_PI_2 * v_mps / m2;
+    let exponent = -std::f64::consts::FRAC_PI_4 * (v_mps * v_mps) / m2;
+    coeff * exponent.exp()
+}
+
+/// Normalized IEC Class II wind-turbine power curve `P(v) / P_rated` in `[0, 1]`.
+pub fn iec_normalized_turbine_power(
+    v_mps: f64,
+    cut_in_mps: f64,
+    rated_mps: f64,
+    cut_out_mps: f64,
+) -> f64 {
+    if v_mps < cut_in_mps || v_mps > cut_out_mps || rated_mps <= cut_in_mps {
+        return 0.0;
+    }
+    if v_mps >= rated_mps {
+        return 1.0;
+    }
+    let v3 = v_mps.powi(3);
+    let ci3 = cut_in_mps.powi(3);
+    let r3 = rated_mps.powi(3);
+    ((v3 - ci3) / (r3 - ci3)).clamp(0.0, 1.0)
+}
+
+/// Computes the 11-point (`3.0..=8.0 m/s` in `0.5 m/s` steps) Wind-Turbine Smart Curtailment
+/// & AEP-vs-Fatality Pareto Frontier audit using a Rayleigh wind distribution, IEC Class II
+/// power curve, and Arnett et al. (2011) / Baerwald et al. (2009) nocturnal bat/avian activity kernels.
+pub fn compute_curtailment_pareto_audit(
+    region: FlywayRegion,
+    doy: f64,
+    mean_hub_wind_mps: f64,
+    night_temp_c: f64,
+) -> CurtailmentParetoReport {
+    let mean_v = mean_hub_wind_mps.clamp(3.0, 15.0);
+    let temp_c = night_temp_c.clamp(-10.0, 40.0);
+    let base_cut_in = 3.0_f64;
+    let rated_mps = 12.0_f64;
+    let cut_out_mps = 25.0_f64;
+    // Active nocturnal migration curtailment window (~140 autumn/spring nights x 8h / 8760h)
+    let migration_season_fraction = 0.128_f64;
+    let hours_per_year = 8760.0_f64;
+
+    // Temperature gating for migratory tree bats (activity drops steeply below 10C)
+    let temp_activity_gate = 1.0 / (1.0 + (-(temp_c - 10.0) / 2.2).exp());
+
+    // Numerical quadrature over v in [0, 28] m/s with dv = 0.05 m/s (560 midpoint panels)
+    let n_steps = 560usize;
+    let v_max = 28.0_f64;
+    let dv = v_max / n_steps as f64;
+
+    let mut total_baseline_cf = 0.0_f64;
+    let mut total_bat_exposure = 0.0_f64;
+    let mut total_avian_exposure = 0.0_f64;
+
+    for i in 0..n_steps {
+        let v = (i as f64 + 0.5) * dv;
+        let pdf = rayleigh_wind_pdf(v, mean_v);
+        let p_base = iec_normalized_turbine_power(v, base_cut_in, rated_mps, cut_out_mps);
+        total_baseline_cf += pdf * p_base * dv;
+        if v >= base_cut_in && v <= cut_out_mps {
+            // Arnett (2011): bat rotor activity peaks at low winds (3-5.5 m/s) and decays steeply above 6 m/s
+            let bat_kernel = (-(v - base_cut_in).max(0.0) / 1.85).exp() * temp_activity_gate;
+            // Nocturnal passerines fly across broader winds (3-11 m/s) with shallower decay
+            let avian_kernel = (-(v - base_cut_in).max(0.0) / 5.5).exp();
+            total_bat_exposure += pdf * bat_kernel * dv;
+            total_avian_exposure += pdf * avian_kernel * dv;
+        }
+    }
+
+    let baseline_aep_mwh_per_mw_yr = (total_baseline_cf * hours_per_year).max(1.0);
+    let thresholds: [f64; 11] = [3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 7.5, 8.0];
+    let mut sweep = Vec::with_capacity(thresholds.len());
+
+    for &cut_in in &thresholds {
+        let mut curtailed_cf = 0.0_f64;
+        let mut curtailed_prob = 0.0_f64;
+        let mut avoided_bat = 0.0_f64;
+        let mut avoided_avian = 0.0_f64;
+
+        for i in 0..n_steps {
+            let v = (i as f64 + 0.5) * dv;
+            if v >= base_cut_in && v < cut_in {
+                let pdf = rayleigh_wind_pdf(v, mean_v);
+                let p_base = iec_normalized_turbine_power(v, base_cut_in, rated_mps, cut_out_mps);
+                curtailed_cf += pdf * p_base * dv;
+                curtailed_prob += pdf * dv;
+                let bat_kernel = (-(v - base_cut_in).max(0.0) / 1.85).exp() * temp_activity_gate;
+                let avian_kernel = (-(v - base_cut_in).max(0.0) / 5.5).exp();
+                avoided_bat += pdf * bat_kernel * dv;
+                avoided_avian += pdf * avian_kernel * dv;
+            }
+        }
+
+        let bat_fatality_reduction_pct = if total_bat_exposure > 1e-12 {
+            (100.0 * avoided_bat / total_bat_exposure).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let avian_risk_reduction_pct = if total_avian_exposure > 1e-12 {
+            (100.0 * avoided_avian / total_avian_exposure).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+
+        let lost_mwh = curtailed_cf * hours_per_year * migration_season_fraction;
+        let aep_loss_pct = (100.0 * lost_mwh / baseline_aep_mwh_per_mw_yr).clamp(0.0, 100.0);
+        let active_mwh = (baseline_aep_mwh_per_mw_yr - lost_mwh).max(0.0);
+        let curtailed_night_hours_pct = (100.0 * curtailed_prob).clamp(0.0, 100.0);
+        let efficiency = if aep_loss_pct > 1e-6 {
+            bat_fatality_reduction_pct / aep_loss_pct
+        } else {
+            0.0
+        };
+
+        sweep.push(CurtailmentSweepPoint {
+            cut_in_mps: cut_in,
+            bat_fatality_reduction_pct,
+            avian_risk_reduction_pct,
+            aep_loss_pct,
+            curtailed_night_hours_pct,
+            active_generation_mwh_per_mw_yr: active_mwh,
+            lost_generation_mwh_per_mw_yr: lost_mwh,
+            fatality_reduction_per_pct_aep_loss: efficiency,
+            is_pareto_knee: false,
+        });
+    }
+
+    // Select Pareto knee minimizing Euclidean distance to utopia (100% bat reduction, 0% AEP loss)
+    // with AEP loss scaled to [0, 1] over the observed max loss.
+    let max_loss = sweep
+        .iter()
+        .map(|p| p.aep_loss_pct)
+        .fold(0.0_f64, f64::max)
+        .max(1e-6);
+    let mut best_idx = 0usize;
+    let mut best_dist = f64::INFINITY;
+    for (idx, pt) in sweep.iter().enumerate() {
+        let dx = 1.0 - (pt.bat_fatality_reduction_pct / 100.0);
+        let dy = pt.aep_loss_pct / max_loss;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist < best_dist {
+            best_dist = dist;
+            best_idx = idx;
+        }
+    }
+    if let Some(knee) = sweep.get_mut(best_idx) {
+        knee.is_pareto_knee = true;
+    }
+    let (recommended_cut_in_mps, recommended_bat_reduction_pct, recommended_aep_loss_pct) = sweep
+        .get(best_idx)
+        .map(|p| (p.cut_in_mps, p.bat_fatality_reduction_pct, p.aep_loss_pct))
+        .unwrap_or((5.0, 0.0, 0.0));
+
+    CurtailmentParetoReport {
+        schema_version: "aeroflyway_curtailment_pareto_v1".to_string(),
+        region_code: region.code().to_string(),
+        region_label: region.label().to_string(),
+        doy: doy.clamp(1.0, 365.0),
+        mean_hub_wind_mps: mean_v,
+        night_temp_c: temp_c,
+        migration_season_fraction,
+        rated_wind_mps: rated_mps,
+        cut_out_mps,
+        baseline_aep_mwh_per_mw_yr,
+        recommended_cut_in_mps,
+        recommended_bat_reduction_pct,
+        recommended_aep_loss_pct,
+        sweep,
+    }
+}
+
+/// Formats a `CurtailmentParetoReport` as pretty-printed JSON.
+pub fn format_curtailment_pareto_json(report: &CurtailmentParetoReport) -> Result<String, String> {
+    serde_json::to_string_pretty(report)
+        .map_err(|e| format!("Serialize curtailment Pareto JSON failed: {e}"))
+}
+
+/// Formats a `CurtailmentParetoReport` as RFC 4180 CSV.
+pub fn format_curtailment_pareto_csv(report: &CurtailmentParetoReport) -> String {
+    let mut out = String::from(
+        "region_code,doy,mean_hub_wind_mps,night_temp_c,cut_in_mps,bat_fatality_reduction_pct,avian_risk_reduction_pct,aep_loss_pct,curtailed_night_hours_pct,active_mwh_per_mw_yr,lost_mwh_per_mw_yr,bat_red_per_pct_aep_loss,is_pareto_knee\n",
+    );
+    for p in &report.sweep {
+        out.push_str(&format!(
+            "{},{:.1},{:.2},{:.1},{:.1},{:.2},{:.2},{:.4},{:.2},{:.2},{:.2},{:.2},{}\n",
+            report.region_code,
+            report.doy,
+            report.mean_hub_wind_mps,
+            report.night_temp_c,
+            p.cut_in_mps,
+            p.bat_fatality_reduction_pct,
+            p.avian_risk_reduction_pct,
+            p.aep_loss_pct,
+            p.curtailed_night_hours_pct,
+            p.active_generation_mwh_per_mw_yr,
+            p.lost_generation_mwh_per_mw_yr,
+            p.fatality_reduction_per_pct_aep_loss,
+            p.is_pareto_knee
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod energetics_tests {
     use super::*;
@@ -1678,5 +1923,49 @@ mod energetics_tests {
         let csv = format_flight_energetics_csv(&report);
         assert!(csv.contains("bird_passerine"));
         assert!(csv.contains("wind_profit_pct"));
+    }
+
+    #[test]
+    fn curtailment_pareto_audit_scales_monotonically_and_hits_arnett_band() {
+        let rep = compute_curtailment_pareto_audit(FlywayRegion::AtlanticAmericas, 272.0, 7.2, 16.0);
+        assert_eq!(rep.schema_version, "aeroflyway_curtailment_pareto_v1");
+        assert_eq!(rep.sweep.len(), 11);
+        assert!(rep.baseline_aep_mwh_per_mw_yr > 2000.0);
+
+        // 3.0 m/s baseline should have 0% reduction and 0% AEP loss
+        assert_eq!(rep.sweep[0].bat_fatality_reduction_pct, 0.0);
+        assert_eq!(rep.sweep[0].aep_loss_pct, 0.0);
+
+        for w in rep.sweep.windows(2) {
+            assert!(w[1].bat_fatality_reduction_pct >= w[0].bat_fatality_reduction_pct);
+            assert!(w[1].avian_risk_reduction_pct >= w[0].avian_risk_reduction_pct);
+            assert!(w[1].aep_loss_pct >= w[0].aep_loss_pct);
+        }
+
+        // Arnett (2011) benchmark: 5.0 m/s cut-in achieves >=45% bat reduction with <2% annual AEP loss
+        let p5 = rep
+            .sweep
+            .iter()
+            .find(|p| (p.cut_in_mps - 5.0).abs() < 1e-6)
+            .expect("5.0 m/s sweep point");
+        assert!(
+            p5.bat_fatality_reduction_pct >= 45.0,
+            "5.0 m/s bat reduction ({}) too low",
+            p5.bat_fatality_reduction_pct
+        );
+        assert!(
+            p5.aep_loss_pct <= 2.5,
+            "5.0 m/s AEP loss ({}) too high",
+            p5.aep_loss_pct
+        );
+
+        let knee_count = rep.sweep.iter().filter(|p| p.is_pareto_knee).count();
+        assert_eq!(knee_count, 1);
+        assert!(rep.recommended_cut_in_mps >= 4.5 && rep.recommended_cut_in_mps <= 6.5);
+
+        let json = format_curtailment_pareto_json(&rep).expect("serialize curtailment json");
+        assert!(json.contains("aeroflyway_curtailment_pareto_v1"));
+        let csv = format_curtailment_pareto_csv(&rep);
+        assert_eq!(csv.lines().count(), 12);
     }
 }

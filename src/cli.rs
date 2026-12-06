@@ -41,8 +41,10 @@ use crate::ingest::{
     run_blocking_ingest, summarize_radar_column_diagnostics, Cmip6Scenario, SynopticNodeWeather,
 };
 use crate::physics::{
-    compute_flight_energetics_audit, default_synoptic_nodes_for_region,
-    format_flight_energetics_csv, format_flight_energetics_json, AeroPhysicsEngine, SeasonPreset,
+    compute_curtailment_pareto_audit, compute_flight_energetics_audit,
+    default_synoptic_nodes_for_region, format_curtailment_pareto_csv,
+    format_curtailment_pareto_json, format_flight_energetics_csv, format_flight_energetics_json,
+    AeroPhysicsEngine, SeasonPreset,
     SimulationParams,
 };
 use image::RgbaImage;
@@ -218,6 +220,10 @@ pub fn try_dispatch_cli() -> Result<CliDispatchOutcome, String> {
             run_cli_energetics(&args[1..])?;
             Ok(CliDispatchOutcome::HandledExit)
         }
+        "curtailment-audit" => {
+            run_cli_curtailment_audit(&args[1..])?;
+            Ok(CliDispatchOutcome::HandledExit)
+        }
         other => Err(format!(
             "Unknown subcommand '{other}'. Run `aeroflyway --help` for usage."
         )),
@@ -267,6 +273,16 @@ USAGE:
   aeroflyway sync [OPTIONS]                  Headless sync of Open-Meteo, CMIP6, Radar S3, GLO-90 & biodiversity
   aeroflyway compare-corridors [OPTIONS]     Compare migration mortality & Lights-Out curfews across all 5 corridors
   aeroflyway energetics [OPTIONS]            Pennycuick/Breguet flight energetics & altitude wind-profit audit
+  aeroflyway curtailment-audit [OPTIONS]     Wind-turbine smart curtailment & AEP-vs-fatality Pareto frontier
+
+CURTAILMENT AUDIT OPTIONS (`aeroflyway curtailment-audit`):
+  --region <code>            pacific | central | atlantic | palearctic | east_asia [default: pacific]
+  --doy <f64>                Day of Year (1..365) [default: 272.0]
+  --mean-wind-mps <f64>      Mean hub-height Rayleigh wind speed in m/s [default: 7.2]
+  --temp-c <f64>             Nocturnal ambient temperature in deg C [default: 16.0]
+  --json-out <path>          Write structured CurtailmentParetoReport JSON
+  --csv-out <path>           Write 11-point cut-in sweep CSV
+  --out-dir <dir>            Output folder when --json-out/--csv-out omitted [default: exports]
 
 ENERGETICS OPTIONS (`aeroflyway energetics`):
   --region <code>            pacific | central | atlantic | palearctic | east_asia [default: pacific]
@@ -1583,6 +1599,116 @@ fn run_cli_energetics(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_cli_curtailment_audit(args: &[String]) -> Result<(), String> {
+    let mut region = FlywayRegion::PacificAmericas;
+    let mut doy = 272.0_f64;
+    let mut mean_wind_mps = 7.2_f64;
+    let mut temp_c = 16.0_f64;
+    let mut out_dir = PathBuf::from("exports");
+    let mut json_out: Option<PathBuf> = None;
+    let mut csv_out: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_cli_help();
+                return Ok(());
+            }
+            "--region" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| "Missing value after `--region`".to_string())?;
+                region = FlywayRegion::from_str_code(raw)
+                    .ok_or_else(|| format!("Unknown flyway region '{raw}'"))?;
+            }
+            "--doy" => {
+                i += 1;
+                doy = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value after `--doy`".to_string())?
+                    .parse::<f64>()
+                    .map_err(|_| "Invalid `--doy` numeric value".to_string())?
+                    .clamp(1.0, 365.0);
+            }
+            "--mean-wind-mps" => {
+                i += 1;
+                mean_wind_mps = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value after `--mean-wind-mps`".to_string())?
+                    .parse::<f64>()
+                    .map_err(|_| "Invalid `--mean-wind-mps` numeric value".to_string())?;
+            }
+            "--temp-c" => {
+                i += 1;
+                temp_c = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value after `--temp-c`".to_string())?
+                    .parse::<f64>()
+                    .map_err(|_| "Invalid `--temp-c` numeric value".to_string())?;
+            }
+            "--out-dir" => {
+                i += 1;
+                out_dir = PathBuf::from(
+                    args.get(i).ok_or_else(|| "Missing path after `--out-dir`".to_string())?,
+                );
+            }
+            "--json-out" => {
+                i += 1;
+                json_out = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| "Missing path after `--json-out`".to_string())?,
+                ));
+            }
+            "--csv-out" => {
+                i += 1;
+                csv_out = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| "Missing path after `--csv-out`".to_string())?,
+                ));
+            }
+            flag => return Err(format!("Unrecognized `curtailment-audit` flag '{flag}'")),
+        }
+        i += 1;
+    }
+
+    let report = compute_curtailment_pareto_audit(region, doy, mean_wind_mps, temp_c);
+    let json_path =
+        json_out.unwrap_or_else(|| out_dir.join("aeroflyway_curtailment_pareto.json"));
+    let csv_path = csv_out.unwrap_or_else(|| out_dir.join("aeroflyway_curtailment_pareto.csv"));
+    if let Some(parent) = json_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Create JSON parent dir failed: {e}"))?;
+        }
+    }
+    if let Some(parent) = csv_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("Create CSV parent dir failed: {e}"))?;
+        }
+    }
+
+    let json_txt = format_curtailment_pareto_json(&report)?;
+    let csv_txt = format_curtailment_pareto_csv(&report);
+    fs::write(&json_path, json_txt)
+        .map_err(|e| format!("Write curtailment JSON failed: {e}"))?;
+    fs::write(&csv_path, csv_txt).map_err(|e| format!("Write curtailment CSV failed: {e}"))?;
+
+    println!(
+        "[AeroFlyway v0.6 Curtailment Pareto] {} | DOY {:.0} | Mean Wind {:.1} m/s | Temp {:.1} C | Knee: {:.1} m/s (-{:.1}% bat strikes, -{:.2}% AEP)",
+        report.region_label,
+        report.doy,
+        report.mean_hub_wind_mps,
+        report.night_temp_c,
+        report.recommended_cut_in_mps,
+        report.recommended_bat_reduction_pct,
+        report.recommended_aep_loss_pct
+    );
+    println!(
+        "  Wrote JSON -> {} and CSV -> {}",
+        json_path.display(),
+        csv_path.display()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1716,6 +1842,43 @@ mod tests {
         assert_eq!(parsed["guilds"].as_array().map(|a| a.len()), Some(4));
         let csv_txt = fs::read_to_string(&csv_out).expect("read energetics csv");
         assert!(csv_txt.contains("optimal_range_km,wind_profit_pct,stopover_refuel_days"));
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cli_curtailment_audit_writes_json_and_csv_pareto_frontier() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "aeroflyway_cli_curtailment_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let json_out = tmp_dir.join("curtailment.json");
+        let csv_out = tmp_dir.join("curtailment.csv");
+        let args = vec![
+            "--region".to_string(),
+            "atlantic".to_string(),
+            "--doy".to_string(),
+            "270".to_string(),
+            "--mean-wind-mps".to_string(),
+            "7.2".to_string(),
+            "--temp-c".to_string(),
+            "16.5".to_string(),
+            "--json-out".to_string(),
+            json_out.display().to_string(),
+            "--csv-out".to_string(),
+            csv_out.display().to_string(),
+        ];
+        run_cli_curtailment_audit(&args).expect("curtailment-audit CLI succeeds");
+        assert!(json_out.exists());
+        assert!(csv_out.exists());
+
+        let json_txt = fs::read_to_string(&json_out).expect("read curtailment json");
+        let parsed: serde_json::Value = serde_json::from_str(&json_txt).expect("valid json");
+        assert_eq!(parsed["schema_version"], "aeroflyway_curtailment_pareto_v1");
+        assert_eq!(parsed["sweep"].as_array().map(|a| a.len()), Some(11));
+        let csv_txt = fs::read_to_string(&csv_out).expect("read curtailment csv");
+        assert!(csv_txt.contains("bat_fatality_reduction_pct"));
+        assert!(csv_txt.contains("is_pareto_knee"));
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
