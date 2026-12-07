@@ -22,6 +22,7 @@ Pure-Rust desktop aeroecology GIS (`#![forbid(unsafe_code)]` library core, `#![d
   - Pure-Rust `VPTS` CSV parser (`radar,datetime,height,u,v,...,dens,sd_vvp`), S/C-band clutter filtering (`sd_vvp`), public S3 probes (`unidata-nexrad-level2-chunks`, `aloftdata.s3-eu-west-1.amazonaws.com`), and Migration Traffic Rate (`MTR`, `birds/km/hr`) integration using actual sorted gate thicknesses `Δh` (supporting `100 m`, `200 m`, `500 m`, or non-uniform bins).
   - Computes `bioRad`/`vol2bird` column diagnostics (`RadarColumnDiagnostics`: Vertically Integrated Density `VID` in `birds/km^2`, density-weighted vector speed/track `deg`, Rayleigh directional coherence `R`, height quantiles `H25`/`H50`/`H75`/`H90`, and rotor-zone exposure `%` `<= antenna + 220 m`), exposed in the Radar VPTS dock tab, `Ctrl+K` palette, and `aeroflyway radar --json-out <path>`.
   - Computes Pennycuick/Breguet aerodynamic flight-energetics & Liechti/Kemp altitude wind-profit budgets (`compute_flight_energetics_audit`) across nocturnal passerines, shorebirds, migratory tree bats, and monarch butterflies, exposed via `aeroflyway energetics`, the Radar VPTS dock strip, and `Ctrl+K` (`aeroflyway_flight_energetics.json`).
+  - Computes 365-day spring green-wave advance vs. taxon-specific arrival plasticity & Gaussian breeding-window trophic mismatch (`compute_phenology_mismatch_audit`) across all 5 global flyways and CMIP6 SSP pathways, exposed via `aeroflyway phenology-audit` and `Ctrl+K` (`aeroflyway_phenology_mismatch.json` / `.csv`).
 - **WAV/GUANO STFT Bioacoustics, Ecoacoustic Indices & Pieretti Power ACI (`src/acoustics.rs`, `src/cli.rs`)**:
   - Decodes 8/16/24/32-bit PCM & 32-bit IEEE float `.wav` files with embedded GUANO coordinates, computes power-based (`mag^2`) Pieretti Acoustic Complexity Index across all frames including the final frame, normalized Shannon Spectral Entropy (`H_f`), Boelman Bioacoustic Index (`BAI`), and Normalized Difference Soundscape Index (`NDSI`), and retains short (`~2 ms`) ultrasonic bat echolocation pulses on multi-second recordings via overlapping analysis hops and max-hold display aggregation.
   - Computes pulse cadence & inter-pulse interval (`IPI`) kinematics, bat terminal feeding-buzz detection, and **ISO 9613-1:1993** atmospheric ultrasonic/avian absorption & effective detection range (`analyze_pulse_cadence`, `iso9613_absorption_db_per_m`, `effective_detection_range_m`), surfaced in the WAV STFT dock, `inspect-wav` CSV/JSON (`--json-out`), and `Ctrl+K` STFT JSON export (`aeroflyway_stft_acoustics.json`).
@@ -90,6 +91,9 @@ cargo run --release -- energetics --region pacific --doy 272 --ssp ssp245 --smok
 # Compute Wind-Turbine Smart Curtailment & AEP-vs-Fatality Pareto frontier (JSON + CSV)
 cargo run --release -- curtailment-audit --region atlantic --doy 270 --mean-wind-mps 7.2 --temp-c 16.0 --out-dir exports
 
+# Compute 365-day spring green-wave advance & trophic mismatch audit across migratory guilds (JSON + CSV)
+cargo run --release -- phenology-audit --region palearctic --ssp ssp585 --out-dir exports
+
 # Headless live public API sync (Open-Meteo, CMIP6, CAMS, Radar S3, GLO-90 DEM, iNat, GBIF, USWTDB, eBird)
 cargo run --release -- sync --region pacific --ssp ssp245 --warmup-hours 12 \
   --db aeroflyway.db --export-dir exports
@@ -97,7 +101,7 @@ cargo run --release -- sync --region pacific --ssp ssp245 --warmup-hours 12 \
 
 ## Validation Suite & Empirical Metrics
 
-Run the full unit and headless integration validation suite (`35` tests across `src/lib.rs`, `src/main.rs`, and `tests/headless_validation.rs`):
+Run the full unit and headless integration validation suite (`37` tests across `src/lib.rs`, `src/main.rs`, and `tests/headless_validation.rs`):
 
 ```bash
 cargo test --all-targets

@@ -36,9 +36,11 @@ pub use export::{
 };
 pub use physics::{
     breguet_still_air_endurance_and_range, compute_curtailment_pareto_audit,
-    compute_flight_energetics_audit, drift_compensated_ground_speed_mps,
-    format_curtailment_pareto_csv, format_curtailment_pareto_json, format_flight_energetics_csv,
-    format_flight_energetics_json, iec_normalized_turbine_power, rayleigh_wind_pdf,
-    AltitudeWindProfitRow, CurtailmentParetoReport, CurtailmentSweepPoint, FlightEnergeticsReport,
-    TaxonFlightBudget,
+    compute_flight_energetics_audit, compute_phenology_mismatch_audit,
+    drift_compensated_ground_speed_mps, format_curtailment_pareto_csv,
+    format_curtailment_pareto_json, format_flight_energetics_csv, format_flight_energetics_json,
+    format_phenology_mismatch_csv, format_phenology_mismatch_json, iec_normalized_turbine_power,
+    rayleigh_wind_pdf, AltitudeWindProfitRow, CurtailmentParetoReport, CurtailmentSweepPoint,
+    FlightEnergeticsReport, GuildPhenologyShift, PhenologyMismatchReport, TaxonFlightBudget,
+    TrophicMismatchSeverity,
 };

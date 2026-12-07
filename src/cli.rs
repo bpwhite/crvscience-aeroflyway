@@ -42,8 +42,9 @@ use crate::ingest::{
 };
 use crate::physics::{
     compute_curtailment_pareto_audit, compute_flight_energetics_audit,
-    default_synoptic_nodes_for_region, format_curtailment_pareto_csv,
-    format_curtailment_pareto_json, format_flight_energetics_csv, format_flight_energetics_json,
+    compute_phenology_mismatch_audit, default_synoptic_nodes_for_region,
+    format_curtailment_pareto_csv, format_curtailment_pareto_json, format_flight_energetics_csv,
+    format_flight_energetics_json, format_phenology_mismatch_csv, format_phenology_mismatch_json,
     AeroPhysicsEngine, SeasonPreset,
     SimulationParams,
 };
@@ -224,6 +225,10 @@ pub fn try_dispatch_cli() -> Result<CliDispatchOutcome, String> {
             run_cli_curtailment_audit(&args[1..])?;
             Ok(CliDispatchOutcome::HandledExit)
         }
+        "phenology-audit" => {
+            run_cli_phenology_audit(&args[1..])?;
+            Ok(CliDispatchOutcome::HandledExit)
+        }
         other => Err(format!(
             "Unknown subcommand '{other}'. Run `aeroflyway --help` for usage."
         )),
@@ -274,6 +279,15 @@ USAGE:
   aeroflyway compare-corridors [OPTIONS]     Compare migration mortality & Lights-Out curfews across all 5 corridors
   aeroflyway energetics [OPTIONS]            Pennycuick/Breguet flight energetics & altitude wind-profit audit
   aeroflyway curtailment-audit [OPTIONS]     Wind-turbine smart curtailment & AEP-vs-fatality Pareto frontier
+  aeroflyway phenology-audit [OPTIONS]       365-day spring green-wave advance & trophic mismatch audit
+
+PHENOLOGY AUDIT OPTIONS (`aeroflyway phenology-audit`):
+  --region <code>            pacific | central | atlantic | palearctic | east_asia [default: pacific]
+  --ssp <code>               baseline | ssp126 | ssp245 | ssp370 | ssp585 [default: ssp245]
+  --temp-offset <f64>        Additional local temperature anomaly in deg C [default: 0.0]
+  --json-out <path>          Write structured PhenologyMismatchReport JSON
+  --csv-out <path>           Write multi-guild phenology mismatch CSV
+  --out-dir <dir>            Output folder when --json-out/--csv-out omitted [default: exports]
 
 CURTAILMENT AUDIT OPTIONS (`aeroflyway curtailment-audit`):
   --region <code>            pacific | central | atlantic | palearctic | east_asia [default: pacific]
@@ -1709,6 +1723,112 @@ fn run_cli_curtailment_audit(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_cli_phenology_audit(args: &[String]) -> Result<(), String> {
+    let mut region = FlywayRegion::PacificAmericas;
+    let mut ssp = Cmip6Scenario::Ssp245Intermediate;
+    let mut temp_offset = 0.0_f64;
+    let mut out_dir = PathBuf::from("exports");
+    let mut json_out: Option<PathBuf> = None;
+    let mut csv_out: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_cli_help();
+                return Ok(());
+            }
+            "--region" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value after `--region`".to_string())?;
+                region = FlywayRegion::from_str_code(raw)
+                    .ok_or_else(|| format!("Unknown flyway region '{raw}'"))?;
+            }
+            "--ssp" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value after `--ssp`".to_string())?;
+                ssp = Cmip6Scenario::from_str_code(raw)
+                    .ok_or_else(|| format!("Unknown CMIP6 scenario '{raw}'"))?;
+            }
+            "--temp-offset" => {
+                i += 1;
+                temp_offset = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value after `--temp-offset`".to_string())?
+                    .parse::<f64>()
+                    .map_err(|_| "Invalid `--temp-offset` numeric value".to_string())?;
+            }
+            "--out-dir" => {
+                i += 1;
+                out_dir = PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "Missing path after `--out-dir`".to_string())?,
+                );
+            }
+            "--json-out" => {
+                i += 1;
+                json_out = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "Missing path after `--json-out`".to_string())?,
+                ));
+            }
+            "--csv-out" => {
+                i += 1;
+                csv_out = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "Missing path after `--csv-out`".to_string())?,
+                ));
+            }
+            flag => return Err(format!("Unrecognized `phenology-audit` flag '{flag}'")),
+        }
+        i += 1;
+    }
+
+    let report = compute_phenology_mismatch_audit(region, ssp, temp_offset);
+    let json_path =
+        json_out.unwrap_or_else(|| out_dir.join("aeroflyway_phenology_mismatch.json"));
+    let csv_path = csv_out.unwrap_or_else(|| out_dir.join("aeroflyway_phenology_mismatch.csv"));
+    if let Some(parent) = json_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Create JSON parent dir failed: {e}"))?;
+        }
+    }
+    if let Some(parent) = csv_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Create CSV parent dir failed: {e}"))?;
+        }
+    }
+
+    let json_txt = format_phenology_mismatch_json(&report)?;
+    let csv_txt = format_phenology_mismatch_csv(&report);
+    fs::write(&json_path, json_txt)
+        .map_err(|e| format!("Write phenology JSON failed: {e}"))?;
+    fs::write(&csv_path, csv_txt).map_err(|e| format!("Write phenology CSV failed: {e}"))?;
+
+    println!(
+        "[AeroFlyway v0.6 Phenology Mismatch] {} | {} (+{:.2} C) | Green-Wave -{:.1} d (DOY {:.1}) | Mean Overlap {:.1}% | Severe Guilds: {}",
+        report.region_label,
+        report.ssp_label,
+        report.effective_warming_c,
+        report.green_wave_advance_days,
+        report.projected_green_wave_doy,
+        report.mean_breeding_overlap_pct,
+        report.severe_mismatch_guild_count
+    );
+    println!(
+        "  Wrote JSON -> {} and CSV -> {}",
+        json_path.display(),
+        csv_path.display()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1879,6 +1999,41 @@ mod tests {
         let csv_txt = fs::read_to_string(&csv_out).expect("read curtailment csv");
         assert!(csv_txt.contains("bat_fatality_reduction_pct"));
         assert!(csv_txt.contains("is_pareto_knee"));
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cli_phenology_audit_writes_json_and_csv_trophic_mismatch() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "aeroflyway_cli_phenology_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let json_out = tmp_dir.join("phenology.json");
+        let csv_out = tmp_dir.join("phenology.csv");
+        let args = vec![
+            "--region".to_string(),
+            "palearctic".to_string(),
+            "--ssp".to_string(),
+            "ssp585".to_string(),
+            "--temp-offset".to_string(),
+            "0.5".to_string(),
+            "--json-out".to_string(),
+            json_out.display().to_string(),
+            "--csv-out".to_string(),
+            csv_out.display().to_string(),
+        ];
+        run_cli_phenology_audit(&args).expect("phenology-audit CLI succeeds");
+        assert!(json_out.exists());
+        assert!(csv_out.exists());
+
+        let json_txt = fs::read_to_string(&json_out).expect("read phenology json");
+        let parsed: serde_json::Value = serde_json::from_str(&json_txt).expect("valid json");
+        assert_eq!(parsed["schema_version"], "aeroflyway_phenology_mismatch_v1");
+        assert_eq!(parsed["guilds"].as_array().map(|a| a.len()), Some(4));
+        let csv_txt = fs::read_to_string(&csv_out).expect("read phenology csv");
+        assert!(csv_txt.contains("trophic_mismatch_days"));
+        assert!(csv_txt.contains("gaussian_breeding_overlap_pct"));
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

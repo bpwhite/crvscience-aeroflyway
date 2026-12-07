@@ -1846,6 +1846,244 @@ pub fn format_curtailment_pareto_csv(report: &CurtailmentParetoReport) -> String
     out
 }
 
+/// Severity classification of spring green-wave vs. migratory arrival trophic mismatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrophicMismatchSeverity {
+    Synchronized,
+    MildLag,
+    ModerateMismatch,
+    SevereMismatch,
+}
+
+impl TrophicMismatchSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TrophicMismatchSeverity::Synchronized => "Synchronized",
+            TrophicMismatchSeverity::MildLag => "Mild Lag",
+            TrophicMismatchSeverity::ModerateMismatch => "Moderate Mismatch",
+            TrophicMismatchSeverity::SevereMismatch => "Severe Mismatch",
+        }
+    }
+
+    pub fn from_mismatch_days(days: f64) -> Self {
+        let abs_d = days.abs();
+        if abs_d < 3.0 {
+            TrophicMismatchSeverity::Synchronized
+        } else if abs_d < 7.0 {
+            TrophicMismatchSeverity::MildLag
+        } else if abs_d < 13.0 {
+            TrophicMismatchSeverity::ModerateMismatch
+        } else {
+            TrophicMismatchSeverity::SevereMismatch
+        }
+    }
+}
+
+/// Guild-specific phenological arrival shift & trophic overlap diagnostic under climate warming.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GuildPhenologyShift {
+    pub guild_id: String,
+    pub guild_label: String,
+    pub cue_strategy: String,
+    pub baseline_arrival_doy: f64,
+    pub projected_arrival_doy: f64,
+    pub arrival_advance_days: f64,
+    pub resource_advance_days: f64,
+    pub trophic_mismatch_days: f64,
+    pub gaussian_breeding_overlap_pct: f64,
+    pub autumn_departure_delay_days: f64,
+    pub severity: TrophicMismatchSeverity,
+}
+
+/// Multi-guild 365-day phenology shift & spring green-wave trophic mismatch audit report.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PhenologyMismatchReport {
+    pub schema_version: String,
+    pub region_code: String,
+    pub region_label: String,
+    pub ssp_code: String,
+    pub ssp_label: String,
+    pub effective_warming_c: f64,
+    pub corridor_lat_amplification: f64,
+    pub baseline_green_wave_doy: f64,
+    pub projected_green_wave_doy: f64,
+    pub green_wave_advance_days: f64,
+    pub severe_mismatch_guild_count: usize,
+    pub mean_breeding_overlap_pct: f64,
+    pub guilds: Vec<GuildPhenologyShift>,
+}
+
+/// Computes 365-day phenological spring green-wave advance vs. taxon-specific arrival plasticity
+/// (Both et al. 2006 / Mayor et al. 2017 / Usui et al. 2017), quantifying trophic mismatch days
+/// and Gaussian breeding-window overlap `exp(-Delta_t^2 / (4 * sigma^2))` across 4 migratory guilds.
+pub fn compute_phenology_mismatch_audit(
+    region: FlywayRegion,
+    ssp: Cmip6Scenario,
+    custom_temp_offset_c: f64,
+) -> PhenologyMismatchReport {
+    let base_dt = ssp.canonical_delta_t_c();
+    let offset = if custom_temp_offset_c.is_finite() {
+        custom_temp_offset_c.clamp(-2.0, 8.0)
+    } else {
+        0.0
+    };
+    let effective_warming_c = (base_dt + offset).max(0.0);
+
+    // Corridor latitude-dependent polar amplification and baseline spring green-wave DOY
+    let (corridor_lat_amplification, baseline_green_wave_doy) = match region {
+        FlywayRegion::PacificAmericas => (1.18, 108.0),
+        FlywayRegion::CentralAmericasPlatte => (1.24, 114.0),
+        FlywayRegion::AtlanticAmericas => (1.20, 112.0),
+        FlywayRegion::EastAtlanticPalearctic => (1.32, 118.0),
+        FlywayRegion::EastAsianAustralasian => (1.26, 116.0),
+    };
+
+    let regional_dt = effective_warming_c * corridor_lat_amplification;
+    // Spring vegetation/insect emergence advances ~4.9 days per deg C of regional spring warming
+    let green_wave_advance_days = 4.9 * regional_dt;
+    let projected_green_wave_doy = (baseline_green_wave_doy - green_wave_advance_days).clamp(30.0, 180.0);
+
+    // (id, label, cue, arrival_offset_from_gw, plasticity_days_per_c, resource_sigma_days, autumn_delay_per_c)
+    let specs: [(&str, &str, &str, f64, f64, f64, f64); 4] = [
+        (
+            "bird_long_dist_passerine",
+            "Long-Distance Nocturnal Passerines",
+            "Photoperiod-constrained circannual clock",
+            4.0,
+            1.25,
+            12.5,
+            1.6,
+        ),
+        (
+            "bird_arctic_shorebird",
+            "Arctic-Breeding Shorebirds",
+            "Photoperiod + high-latitude staging",
+            14.0,
+            1.65,
+            10.0,
+            1.2,
+        ),
+        (
+            "bat_migratory_tree",
+            "Migratory Tree Bats (Lasiurus / Nyctalus)",
+            "Thermal emergence + insect prey cue",
+            -2.0,
+            3.55,
+            15.0,
+            2.8,
+        ),
+        (
+            "butterfly_monarch",
+            "Migratory Lepidoptera / Monarchs",
+            "Growing-Degree-Day (GDD) thermal tracking",
+            -6.0,
+            4.25,
+            14.0,
+            3.4,
+        ),
+    ];
+
+    let mut guilds = Vec::with_capacity(specs.len());
+    let mut severe_mismatch_guild_count = 0usize;
+    let mut overlap_sum = 0.0_f64;
+
+    for (gid, label, cue, arr_off, plasticity, sigma_days, aut_delay_per_c) in specs {
+        let baseline_arrival_doy = baseline_green_wave_doy + arr_off;
+        // Arctic shorebirds experience stronger breeding-ground amplification (+25% resource advance)
+        let resource_advance_days = if gid == "bird_arctic_shorebird" {
+            green_wave_advance_days * 1.25
+        } else {
+            green_wave_advance_days
+        };
+        let arrival_advance_days = plasticity * regional_dt;
+        let projected_arrival_doy = (baseline_arrival_doy - arrival_advance_days).clamp(25.0, 200.0);
+        let trophic_mismatch_days = (resource_advance_days - arrival_advance_days).max(0.0);
+
+        // Analytical overlap of two equal-width Gaussian phenology curves: exp(-delta^2 / (4 * sigma^2))
+        let denom = (4.0 * sigma_days * sigma_days).max(1.0);
+        let gaussian_breeding_overlap_pct =
+            (100.0 * (-(trophic_mismatch_days * trophic_mismatch_days) / denom).exp())
+                .clamp(0.0, 100.0);
+        let autumn_departure_delay_days = aut_delay_per_c * regional_dt;
+        let severity = TrophicMismatchSeverity::from_mismatch_days(trophic_mismatch_days);
+        if severity == TrophicMismatchSeverity::SevereMismatch {
+            severe_mismatch_guild_count += 1;
+        }
+        overlap_sum += gaussian_breeding_overlap_pct;
+
+        guilds.push(GuildPhenologyShift {
+            guild_id: gid.to_string(),
+            guild_label: label.to_string(),
+            cue_strategy: cue.to_string(),
+            baseline_arrival_doy,
+            projected_arrival_doy,
+            arrival_advance_days,
+            resource_advance_days,
+            trophic_mismatch_days,
+            gaussian_breeding_overlap_pct,
+            autumn_departure_delay_days,
+            severity,
+        });
+    }
+
+    let mean_breeding_overlap_pct = if guilds.is_empty() {
+        100.0
+    } else {
+        overlap_sum / guilds.len() as f64
+    };
+
+    PhenologyMismatchReport {
+        schema_version: "aeroflyway_phenology_mismatch_v1".to_string(),
+        region_code: region.code().to_string(),
+        region_label: region.label().to_string(),
+        ssp_code: ssp.code().to_string(),
+        ssp_label: ssp.label().to_string(),
+        effective_warming_c,
+        corridor_lat_amplification,
+        baseline_green_wave_doy,
+        projected_green_wave_doy,
+        green_wave_advance_days,
+        severe_mismatch_guild_count,
+        mean_breeding_overlap_pct,
+        guilds,
+    }
+}
+
+/// Formats a `PhenologyMismatchReport` as pretty-printed JSON.
+pub fn format_phenology_mismatch_json(report: &PhenologyMismatchReport) -> Result<String, String> {
+    serde_json::to_string_pretty(report)
+        .map_err(|e| format!("Serialize phenology mismatch JSON failed: {e}"))
+}
+
+/// Formats a `PhenologyMismatchReport` as RFC 4180 CSV.
+pub fn format_phenology_mismatch_csv(report: &PhenologyMismatchReport) -> String {
+    let mut out = String::from(
+        "region_code,ssp_code,effective_warming_c,corridor_lat_amplification,baseline_green_wave_doy,projected_green_wave_doy,guild_id,guild_label,baseline_arrival_doy,projected_arrival_doy,arrival_advance_days,resource_advance_days,trophic_mismatch_days,gaussian_breeding_overlap_pct,autumn_departure_delay_days,severity\n",
+    );
+    for g in &report.guilds {
+        out.push_str(&format!(
+            "{},{},{:.2},{:.2},{:.1},{:.1},{},\"{}\",{:.1},{:.1},{:.2},{:.2},{:.2},{:.2},{:.2},{}\n",
+            report.region_code,
+            report.ssp_code,
+            report.effective_warming_c,
+            report.corridor_lat_amplification,
+            report.baseline_green_wave_doy,
+            report.projected_green_wave_doy,
+            g.guild_id,
+            g.guild_label,
+            g.baseline_arrival_doy,
+            g.projected_arrival_doy,
+            g.arrival_advance_days,
+            g.resource_advance_days,
+            g.trophic_mismatch_days,
+            g.gaussian_breeding_overlap_pct,
+            g.autumn_departure_delay_days,
+            g.severity.as_str()
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod energetics_tests {
     use super::*;
@@ -1967,5 +2205,46 @@ mod energetics_tests {
         assert!(json.contains("aeroflyway_curtailment_pareto_v1"));
         let csv = format_curtailment_pareto_csv(&rep);
         assert_eq!(csv.lines().count(), 12);
+    }
+
+    #[test]
+    fn phenology_mismatch_scales_with_ssp_and_photoperiod_guilds_lag_gdd_guilds() {
+        let hist = compute_phenology_mismatch_audit(
+            FlywayRegion::EastAtlanticPalearctic,
+            Cmip6Scenario::BaselineHistorical,
+            0.0,
+        );
+        let mid = compute_phenology_mismatch_audit(
+            FlywayRegion::EastAtlanticPalearctic,
+            Cmip6Scenario::Ssp245Intermediate,
+            0.0,
+        );
+        let high = compute_phenology_mismatch_audit(
+            FlywayRegion::EastAtlanticPalearctic,
+            Cmip6Scenario::Ssp585High,
+            0.0,
+        );
+
+        assert_eq!(high.schema_version, "aeroflyway_phenology_mismatch_v1");
+        assert_eq!(high.guilds.len(), 4);
+        assert!(hist.green_wave_advance_days < mid.green_wave_advance_days);
+        assert!(mid.green_wave_advance_days < high.green_wave_advance_days);
+        assert!(high.mean_breeding_overlap_pct < mid.mean_breeding_overlap_pct);
+        assert!(mid.mean_breeding_overlap_pct <= hist.mean_breeding_overlap_pct);
+
+        // Photoperiod-constrained passerines and Arctic shorebirds suffer larger mismatch than GDD-driven butterflies
+        let pass = &high.guilds[0];
+        let shore = &high.guilds[1];
+        let monarch = &high.guilds[3];
+        assert!(pass.trophic_mismatch_days > monarch.trophic_mismatch_days);
+        assert!(shore.trophic_mismatch_days > pass.trophic_mismatch_days);
+        assert!(shore.gaussian_breeding_overlap_pct < monarch.gaussian_breeding_overlap_pct);
+        assert!(high.severe_mismatch_guild_count >= 2);
+
+        let json = format_phenology_mismatch_json(&high).expect("serialize phenology json");
+        assert!(json.contains("aeroflyway_phenology_mismatch_v1"));
+        let csv = format_phenology_mismatch_csv(&high);
+        assert_eq!(csv.lines().count(), 5);
+        assert!(csv.contains("bird_arctic_shorebird"));
     }
 }

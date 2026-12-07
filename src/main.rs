@@ -59,9 +59,11 @@ use aeroflyway::ingest::{
 use aeroflyway::map_engine::{BasemapProvider, MapLabelPlacer, MapViewport};
 use aeroflyway::physics::{
     compute_curtailment_pareto_audit, compute_flight_energetics_audit, compute_gpu_scale_factor,
-    compute_lights_out_collision_reduction_pct, default_synoptic_nodes_for_region,
-    effective_skyglow_radiance_nw, format_curtailment_pareto_csv, format_curtailment_pareto_json,
-    format_flight_energetics_json, AeroPhysicsEngine, SeasonPreset, SimulationParams,
+    compute_lights_out_collision_reduction_pct, compute_phenology_mismatch_audit,
+    default_synoptic_nodes_for_region, effective_skyglow_radiance_nw,
+    format_curtailment_pareto_csv, format_curtailment_pareto_json, format_flight_energetics_json,
+    format_phenology_mismatch_csv, format_phenology_mismatch_json, AeroPhysicsEngine, SeasonPreset,
+    SimulationParams,
 };
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -111,6 +113,8 @@ enum PaletteAction {
     ExportFlightEnergeticsJson,
     ExportCurtailmentParetoJson,
     ExportCurtailmentParetoCsv,
+    ExportPhenologyMismatchJson,
+    ExportPhenologyMismatchCsv,
 }
 
 fn fuzzy_subsequence_score(query: &str, candidate: &str) -> Option<i32> {
@@ -801,6 +805,50 @@ impl AeroFlywayApp {
         }
     }
 
+    fn export_phenology_mismatch_to_dir(&mut self, as_csv: bool) {
+        let dir = if self.export_dir_input.trim().is_empty() {
+            PathBuf::from("exports")
+        } else {
+            PathBuf::from(self.export_dir_input.trim())
+        };
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.status_line = format!("Phenology mismatch export error: {err}");
+            return;
+        }
+        let report = compute_phenology_mismatch_audit(
+            self.params.region,
+            self.params.cmip6_scenario,
+            self.params.temp_offset_c,
+        );
+        let (out_path, payload) = if as_csv {
+            (
+                dir.join("aeroflyway_phenology_mismatch.csv"),
+                Ok(format_phenology_mismatch_csv(&report)),
+            )
+        } else {
+            (
+                dir.join("aeroflyway_phenology_mismatch.json"),
+                format_phenology_mismatch_json(&report),
+            )
+        };
+        match payload.and_then(|txt| {
+            std::fs::write(&out_path, txt).map_err(|e| format!("write error: {e}"))
+        }) {
+            Ok(()) => {
+                self.status_line = format!(
+                    "Exported Phenology Mismatch {} (GW -{:.1} d, Overlap {:.1}%) -> {}",
+                    if as_csv { "CSV" } else { "JSON" },
+                    report.green_wave_advance_days,
+                    report.mean_breeding_overlap_pct,
+                    out_path.display()
+                );
+            }
+            Err(err) => {
+                self.status_line = format!("Phenology mismatch export failed: {err}");
+            }
+        }
+    }
+
     fn execute_palette_action(&mut self, action: PaletteAction) {
         match action {
             PaletteAction::OpenStartupHub => {
@@ -968,6 +1016,12 @@ impl AeroFlywayApp {
             PaletteAction::ExportCurtailmentParetoCsv => {
                 self.export_curtailment_pareto_to_dir(true);
             }
+            PaletteAction::ExportPhenologyMismatchJson => {
+                self.export_phenology_mismatch_to_dir(false);
+            }
+            PaletteAction::ExportPhenologyMismatchCsv => {
+                self.export_phenology_mismatch_to_dir(true);
+            }
         }
     }
 
@@ -1003,6 +1057,8 @@ impl AeroFlywayApp {
             ("Export: Pennycuick/Breguet Flight Energetics & Wind-Profit JSON", "Exports", PaletteAction::ExportFlightEnergeticsJson),
             ("Export: Wind-Turbine Smart Curtailment Pareto Frontier JSON", "Exports", PaletteAction::ExportCurtailmentParetoJson),
             ("Export: Wind-Turbine Smart Curtailment Pareto Frontier CSV", "Exports", PaletteAction::ExportCurtailmentParetoCsv),
+            ("Export: 365-Day Phenology & Green-Wave Trophic Mismatch JSON", "Exports", PaletteAction::ExportPhenologyMismatchJson),
+            ("Export: 365-Day Phenology & Green-Wave Trophic Mismatch CSV", "Exports", PaletteAction::ExportPhenologyMismatchCsv),
         ]
     }
 
