@@ -60,9 +60,10 @@ use aeroflyway::map_engine::{BasemapProvider, MapLabelPlacer, MapViewport};
 use aeroflyway::physics::{
     compute_curtailment_pareto_audit, compute_flight_energetics_audit, compute_gpu_scale_factor,
     compute_lights_out_collision_reduction_pct, compute_phenology_mismatch_audit,
-    default_synoptic_nodes_for_region, effective_skyglow_radiance_nw,
-    format_curtailment_pareto_csv, format_curtailment_pareto_json, format_flight_energetics_json,
-    format_phenology_mismatch_csv, format_phenology_mismatch_json, AeroPhysicsEngine, SeasonPreset,
+    compute_skyglow_mitigation_audit, default_synoptic_nodes_for_region,
+    effective_skyglow_radiance_nw, format_curtailment_pareto_csv, format_curtailment_pareto_json,
+    format_flight_energetics_json, format_phenology_mismatch_csv, format_phenology_mismatch_json,
+    format_skyglow_audit_csv, format_skyglow_audit_json, AeroPhysicsEngine, SeasonPreset,
     SimulationParams,
 };
 use std::path::PathBuf;
@@ -115,6 +116,8 @@ enum PaletteAction {
     ExportCurtailmentParetoCsv,
     ExportPhenologyMismatchJson,
     ExportPhenologyMismatchCsv,
+    ExportSkyglowAuditJson,
+    ExportSkyglowAuditCsv,
 }
 
 fn fuzzy_subsequence_score(query: &str, candidate: &str) -> Option<i32> {
@@ -849,6 +852,52 @@ impl AeroFlywayApp {
         }
     }
 
+    fn export_skyglow_audit_to_dir(&mut self, as_csv: bool) {
+        let dir = if self.export_dir_input.trim().is_empty() {
+            PathBuf::from("exports")
+        } else {
+            PathBuf::from(self.export_dir_input.trim())
+        };
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.status_line = format!("Skyglow audit export error: {err}");
+            return;
+        }
+        let cloud_cover = (self.params.precip_front_mm_hr / 4.0).clamp(0.0, 1.0);
+        let report = compute_skyglow_mitigation_audit(
+            self.params.region,
+            self.params.lights_out_curfew_pct,
+            cloud_cover,
+            self.engine.metrics.hour_of_day,
+        );
+        let (out_path, payload) = if as_csv {
+            (
+                dir.join("aeroflyway_skyglow_audit.csv"),
+                Ok(format_skyglow_audit_csv(&report)),
+            )
+        } else {
+            (
+                dir.join("aeroflyway_skyglow_audit.json"),
+                format_skyglow_audit_json(&report),
+            )
+        };
+        match payload.and_then(|txt| {
+            std::fs::write(&out_path, txt).map_err(|e| format!("write error: {e}"))
+        }) {
+            Ok(()) => {
+                self.status_line = format!(
+                    "Exported Skyglow Lights-Out Audit {} (-{:.1}% strikes, Priority: {}) -> {}",
+                    if as_csv { "CSV" } else { "JSON" },
+                    report.corridor_avoided_collision_pct,
+                    report.priority_dome_city,
+                    out_path.display()
+                );
+            }
+            Err(err) => {
+                self.status_line = format!("Skyglow audit export failed: {err}");
+            }
+        }
+    }
+
     fn execute_palette_action(&mut self, action: PaletteAction) {
         match action {
             PaletteAction::OpenStartupHub => {
@@ -1022,6 +1071,12 @@ impl AeroFlywayApp {
             PaletteAction::ExportPhenologyMismatchCsv => {
                 self.export_phenology_mismatch_to_dir(true);
             }
+            PaletteAction::ExportSkyglowAuditJson => {
+                self.export_skyglow_audit_to_dir(false);
+            }
+            PaletteAction::ExportSkyglowAuditCsv => {
+                self.export_skyglow_audit_to_dir(true);
+            }
         }
     }
 
@@ -1059,6 +1114,8 @@ impl AeroFlywayApp {
             ("Export: Wind-Turbine Smart Curtailment Pareto Frontier CSV", "Exports", PaletteAction::ExportCurtailmentParetoCsv),
             ("Export: 365-Day Phenology & Green-Wave Trophic Mismatch JSON", "Exports", PaletteAction::ExportPhenologyMismatchJson),
             ("Export: 365-Day Phenology & Green-Wave Trophic Mismatch CSV", "Exports", PaletteAction::ExportPhenologyMismatchCsv),
+            ("Export: VIIRS Skyglow & BirdCast Lights-Out Mitigation Audit JSON", "Exports", PaletteAction::ExportSkyglowAuditJson),
+            ("Export: VIIRS Skyglow & BirdCast Lights-Out Mitigation Audit CSV", "Exports", PaletteAction::ExportSkyglowAuditCsv),
         ]
     }
 

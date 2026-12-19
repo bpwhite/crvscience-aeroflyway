@@ -42,11 +42,11 @@ use crate::ingest::{
 };
 use crate::physics::{
     compute_curtailment_pareto_audit, compute_flight_energetics_audit,
-    compute_phenology_mismatch_audit, default_synoptic_nodes_for_region,
-    format_curtailment_pareto_csv, format_curtailment_pareto_json, format_flight_energetics_csv,
-    format_flight_energetics_json, format_phenology_mismatch_csv, format_phenology_mismatch_json,
-    AeroPhysicsEngine, SeasonPreset,
-    SimulationParams,
+    compute_phenology_mismatch_audit, compute_skyglow_mitigation_audit,
+    default_synoptic_nodes_for_region, format_curtailment_pareto_csv,
+    format_curtailment_pareto_json, format_flight_energetics_csv, format_flight_energetics_json,
+    format_phenology_mismatch_csv, format_phenology_mismatch_json, format_skyglow_audit_csv,
+    format_skyglow_audit_json, AeroPhysicsEngine, SeasonPreset, SimulationParams,
 };
 use image::RgbaImage;
 use rayon::prelude::*;
@@ -229,6 +229,10 @@ pub fn try_dispatch_cli() -> Result<CliDispatchOutcome, String> {
             run_cli_phenology_audit(&args[1..])?;
             Ok(CliDispatchOutcome::HandledExit)
         }
+        "skyglow-audit" => {
+            run_cli_skyglow_audit(&args[1..])?;
+            Ok(CliDispatchOutcome::HandledExit)
+        }
         other => Err(format!(
             "Unknown subcommand '{other}'. Run `aeroflyway --help` for usage."
         )),
@@ -280,6 +284,16 @@ USAGE:
   aeroflyway energetics [OPTIONS]            Pennycuick/Breguet flight energetics & altitude wind-profit audit
   aeroflyway curtailment-audit [OPTIONS]     Wind-turbine smart curtailment & AEP-vs-fatality Pareto frontier
   aeroflyway phenology-audit [OPTIONS]       365-day spring green-wave advance & trophic mismatch audit
+  aeroflyway skyglow-audit [OPTIONS]         VIIRS nighttime skyglow & BirdCast Lights-Out collision mitigation audit
+
+SKYGLOW AUDIT OPTIONS (`aeroflyway skyglow-audit`):
+  --region <code>            pacific | central | atlantic | palearctic | east_asia [default: atlantic]
+  --lights-out <f64>         Lights-Out curfew reduction % (0..100) [default: 85.0]
+  --cloud-cover <f64>        Nocturnal cloud-cover fraction (0.0..1.0; Kyba 2011 amplification) [default: 0.25]
+  --hour-local <f64>         Local nocturnal hour (0..24) [default: 1.0]
+  --json-out <path>          Write structured SkyglowMitigationReport JSON
+  --csv-out <path>           Write metropolitan dome skyglow hazard CSV
+  --out-dir <dir>            Output folder when --json-out/--csv-out omitted [default: exports]
 
 PHENOLOGY AUDIT OPTIONS (`aeroflyway phenology-audit`):
   --region <code>            pacific | central | atlantic | palearctic | east_asia [default: pacific]
@@ -1829,6 +1843,117 @@ fn run_cli_phenology_audit(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_cli_skyglow_audit(args: &[String]) -> Result<(), String> {
+    let mut region = FlywayRegion::AtlanticAmericas;
+    let mut lights_out_pct = 85.0_f64;
+    let mut cloud_cover = 0.25_f64;
+    let mut hour_local = 1.0_f64;
+    let mut out_dir = PathBuf::from("exports");
+    let mut json_out: Option<PathBuf> = None;
+    let mut csv_out: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_cli_help();
+                return Ok(());
+            }
+            "--region" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value after `--region`".to_string())?;
+                region = FlywayRegion::from_str_code(raw)
+                    .ok_or_else(|| format!("Unknown flyway region '{raw}'"))?;
+            }
+            "--lights-out" => {
+                i += 1;
+                lights_out_pct = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value after `--lights-out`".to_string())?
+                    .parse::<f64>()
+                    .map_err(|_| "Invalid `--lights-out` numeric value".to_string())?;
+            }
+            "--cloud-cover" => {
+                i += 1;
+                cloud_cover = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value after `--cloud-cover`".to_string())?
+                    .parse::<f64>()
+                    .map_err(|_| "Invalid `--cloud-cover` numeric value".to_string())?;
+            }
+            "--hour-local" => {
+                i += 1;
+                hour_local = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value after `--hour-local`".to_string())?
+                    .parse::<f64>()
+                    .map_err(|_| "Invalid `--hour-local` numeric value".to_string())?;
+            }
+            "--out-dir" => {
+                i += 1;
+                out_dir = PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "Missing path after `--out-dir`".to_string())?,
+                );
+            }
+            "--json-out" => {
+                i += 1;
+                json_out = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "Missing path after `--json-out`".to_string())?,
+                ));
+            }
+            "--csv-out" => {
+                i += 1;
+                csv_out = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "Missing path after `--csv-out`".to_string())?,
+                ));
+            }
+            flag => return Err(format!("Unrecognized `skyglow-audit` flag '{flag}'")),
+        }
+        i += 1;
+    }
+
+    let report = compute_skyglow_mitigation_audit(region, lights_out_pct, cloud_cover, hour_local);
+    let json_path = json_out.unwrap_or_else(|| out_dir.join("aeroflyway_skyglow_audit.json"));
+    let csv_path = csv_out.unwrap_or_else(|| out_dir.join("aeroflyway_skyglow_audit.csv"));
+    if let Some(parent) = json_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Create JSON parent dir failed: {e}"))?;
+        }
+    }
+    if let Some(parent) = csv_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("Create CSV parent dir failed: {e}"))?;
+        }
+    }
+
+    let json_txt = format_skyglow_audit_json(&report)?;
+    let csv_txt = format_skyglow_audit_csv(&report);
+    fs::write(&json_path, json_txt).map_err(|e| format!("Write skyglow JSON failed: {e}"))?;
+    fs::write(&csv_path, csv_txt).map_err(|e| format!("Write skyglow CSV failed: {e}"))?;
+
+    println!(
+        "[AeroFlyway v0.6 Skyglow Audit] {} | Curfew {:.0}% (Cloud {:.0}% -> {:.2}x) | Avoided Collisions -{:.1}% | Priority Dome: {}",
+        report.region_label,
+        report.lights_out_pct,
+        report.cloud_cover_frac * 100.0,
+        report.cloud_amplification_factor,
+        report.corridor_avoided_collision_pct,
+        report.priority_dome_city
+    );
+    println!(
+        "  Wrote JSON -> {} and CSV -> {}",
+        json_path.display(),
+        csv_path.display()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2034,6 +2159,43 @@ mod tests {
         let csv_txt = fs::read_to_string(&csv_out).expect("read phenology csv");
         assert!(csv_txt.contains("trophic_mismatch_days"));
         assert!(csv_txt.contains("gaussian_breeding_overlap_pct"));
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cli_skyglow_audit_writes_json_and_csv_lights_out_report() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "aeroflyway_cli_skyglow_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let json_out = tmp_dir.join("skyglow.json");
+        let csv_out = tmp_dir.join("skyglow.csv");
+        let args = vec![
+            "--region".to_string(),
+            "atlantic".to_string(),
+            "--lights-out".to_string(),
+            "85".to_string(),
+            "--cloud-cover".to_string(),
+            "0.6".to_string(),
+            "--hour-local".to_string(),
+            "1.0".to_string(),
+            "--json-out".to_string(),
+            json_out.display().to_string(),
+            "--csv-out".to_string(),
+            csv_out.display().to_string(),
+        ];
+        run_cli_skyglow_audit(&args).expect("skyglow-audit CLI succeeds");
+        assert!(json_out.exists());
+        assert!(csv_out.exists());
+
+        let json_txt = fs::read_to_string(&json_out).expect("read skyglow json");
+        let parsed: serde_json::Value = serde_json::from_str(&json_txt).expect("valid json");
+        assert_eq!(parsed["schema_version"], "aeroflyway_skyglow_audit_v1");
+        assert_eq!(parsed["curfew_sweep"].as_array().map(|a| a.len()), Some(6));
+        let csv_txt = fs::read_to_string(&csv_out).expect("read skyglow csv");
+        assert!(csv_txt.contains("falchi_art_to_nat_ratio"));
+        assert!(csv_txt.contains("bortle_class_mitigated"));
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

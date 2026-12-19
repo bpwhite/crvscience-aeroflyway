@@ -2084,6 +2084,320 @@ pub fn format_phenology_mismatch_csv(report: &PhenologyMismatchReport) -> String
     out
 }
 
+/// Ecological-trap severity tier for an urban VIIRS skyglow dome under nocturnal migration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SkyglowTrapSeverity {
+    Low,
+    Elevated,
+    Severe,
+    Critical,
+}
+
+impl SkyglowTrapSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Elevated => "elevated",
+            Self::Severe => "severe",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+/// Dome-level VIIRS nighttime skyglow, Falchi (2016) Bortle scale, Kyba (2011) cloud-amplified
+/// radiance, and Van Doren (2021) Lights-Out collision mitigation diagnostics.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SkyglowDomeAuditRow {
+    pub city_name: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub nominal_radius_km: f64,
+    pub peak_radiance_nw_cm2_sr: f64,
+    pub glass_hazard_index: f64,
+    pub baseline_zenith_radiance_nw: f64,
+    pub mitigated_zenith_radiance_nw: f64,
+    pub falchi_art_to_nat_ratio: f64,
+    pub bortle_class_baseline: u8,
+    pub bortle_class_mitigated: u8,
+    pub attraction_radius_km: f64,
+    pub entrainment_prob_baseline: f64,
+    pub entrainment_prob_mitigated: f64,
+    pub baseline_collision_index: f64,
+    pub mitigated_collision_index: f64,
+    pub avoided_collision_pct: f64,
+    pub trap_severity: SkyglowTrapSeverity,
+}
+
+/// One step in the 6-level BirdCast `Lights-Out` curfew policy sweep (`0%..100%`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SkyglowCurfewSweepPoint {
+    pub lights_out_pct: f64,
+    pub mean_mitigated_radiance_nw: f64,
+    pub mean_entrainment_prob: f64,
+    pub corridor_avoided_collision_pct: f64,
+    pub marginal_reduction_per_10pct: f64,
+}
+
+/// Corridor-wide VIIRS Nighttime Skyglow & BirdCast `Lights-Out` Mitigation Audit report.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SkyglowMitigationReport {
+    pub schema_version: String,
+    pub region_code: String,
+    pub region_label: String,
+    pub hour_local: f64,
+    pub cloud_cover_frac: f64,
+    pub cloud_amplification_factor: f64,
+    pub lights_out_pct: f64,
+    pub priority_dome_city: String,
+    pub corridor_avoided_collision_pct: f64,
+    pub mean_baseline_radiance_nw: f64,
+    pub mean_mitigated_radiance_nw: f64,
+    pub severe_or_critical_dome_count: usize,
+    pub domes: Vec<SkyglowDomeAuditRow>,
+    pub curfew_sweep: Vec<SkyglowCurfewSweepPoint>,
+}
+
+fn bortle_class_from_radiance_nw(rad_nw: f64) -> u8 {
+    // Converts VIIRS zenith radiance (nW/cm^2/sr) to discrete Bortle Dark-Sky classes (1-9)
+    // via Falchi et al. (2016) zenith artificial-to-natural luminance mapping.
+    let r = rad_nw.max(0.0);
+    if r >= 80.0 {
+        9
+    } else if r >= 45.0 {
+        8
+    } else if r >= 22.0 {
+        7
+    } else if r >= 10.0 {
+        6
+    } else if r >= 4.0 {
+        5
+    } else if r >= 1.5 {
+        4
+    } else if r >= 0.5 {
+        3
+    } else if r >= 0.15 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Computes a corridor-wide VIIRS nighttime skyglow & BirdCast `Lights-Out` collision mitigation
+/// audit across all metropolitan domes in `region`, incorporating Kyba et al. (2011) overcast
+/// cloud-amplification, Falchi et al. (2016) Bortle classification, and Van Doren et al. (2021)
+/// non-linear window-lit collision reduction.
+pub fn compute_skyglow_mitigation_audit(
+    region: FlywayRegion,
+    lights_out_pct: f64,
+    cloud_cover_frac: f64,
+    hour_local: f64,
+) -> SkyglowMitigationReport {
+    let lo_pct = if lights_out_pct.is_finite() {
+        lights_out_pct.clamp(0.0, 100.0)
+    } else {
+        85.0
+    };
+    let cloud = if cloud_cover_frac.is_finite() {
+        cloud_cover_frac.clamp(0.0, 1.0)
+    } else {
+        0.25
+    };
+    let hour = if hour_local.is_finite() {
+        hour_local.rem_euclid(24.0)
+    } else {
+        1.0
+    };
+
+    // Kyba et al. (2011) overcast skyglow amplification factor (1.0x clear -> ~3.8x dense low cloud)
+    let cloud_amp = 1.0 + 2.8 * cloud.powf(1.4);
+    let domes_raw = crate::basemap::skyglow_domes_for_region(region);
+    let avoided_policy = compute_lights_out_collision_reduction_pct(lo_pct);
+
+    let mut domes = Vec::with_capacity(domes_raw.len());
+    let mut sum_base_rad = 0.0;
+    let mut sum_mit_rad = 0.0;
+    let mut severe_count = 0usize;
+
+    for d in &domes_raw {
+        let base_rad = effective_skyglow_radiance_nw(
+            d.peak_radiance_nw_cm2_sr,
+            hour,
+            true,
+            0.0,
+            cloud_amp,
+        );
+        let mit_rad = effective_skyglow_radiance_nw(
+            d.peak_radiance_nw_cm2_sr,
+            hour,
+            true,
+            lo_pct,
+            cloud_amp,
+        );
+        // Falchi et al. (2016): 1 nW/cm^2/sr ~ 0.064 mcd/m^2 vs natural 0.174 mcd/m^2 background
+        let falchi_ratio = (mit_rad * 0.064) / 0.174;
+        let bortle_base = bortle_class_from_radiance_nw(base_rad);
+        let bortle_mit = bortle_class_from_radiance_nw(mit_rad);
+        let attraction_radius_km =
+            d.radius_km * (mit_rad.max(0.2) / d.peak_radiance_nw_cm2_sr.max(1.0)).sqrt().clamp(0.25, 2.2);
+
+        let entrain_base =
+            (1.0 - (-0.014 * base_rad * (0.65 + 0.5 * d.glass_hazard_index)).exp()).clamp(0.0, 0.99);
+        let entrain_mit =
+            (1.0 - (-0.014 * mit_rad * (0.65 + 0.5 * d.glass_hazard_index)).exp()).clamp(0.0, 0.99);
+
+        let base_coll = d.glass_hazard_index * (base_rad / 50.0).max(0.05).powf(0.84) * 100.0;
+        let mit_coll = base_coll * (1.0 - avoided_policy / 100.0);
+        let avoided_pct = if base_coll > 1e-9 {
+            100.0 * (1.0 - mit_coll / base_coll)
+        } else {
+            0.0
+        };
+
+        let trap_severity = if mit_coll >= 90.0 {
+            SkyglowTrapSeverity::Critical
+        } else if mit_coll >= 45.0 {
+            SkyglowTrapSeverity::Severe
+        } else if mit_coll >= 18.0 {
+            SkyglowTrapSeverity::Elevated
+        } else {
+            SkyglowTrapSeverity::Low
+        };
+        if matches!(
+            trap_severity,
+            SkyglowTrapSeverity::Severe | SkyglowTrapSeverity::Critical
+        ) {
+            severe_count += 1;
+        }
+        sum_base_rad += base_rad;
+        sum_mit_rad += mit_rad;
+
+        domes.push(SkyglowDomeAuditRow {
+            city_name: d.city_name.to_string(),
+            lat: d.lat,
+            lon: d.lon,
+            nominal_radius_km: d.radius_km,
+            peak_radiance_nw_cm2_sr: d.peak_radiance_nw_cm2_sr,
+            glass_hazard_index: d.glass_hazard_index,
+            baseline_zenith_radiance_nw: base_rad,
+            mitigated_zenith_radiance_nw: mit_rad,
+            falchi_art_to_nat_ratio: falchi_ratio,
+            bortle_class_baseline: bortle_base,
+            bortle_class_mitigated: bortle_mit,
+            attraction_radius_km,
+            entrainment_prob_baseline: entrain_base,
+            entrainment_prob_mitigated: entrain_mit,
+            baseline_collision_index: base_coll,
+            mitigated_collision_index: mit_coll,
+            avoided_collision_pct: avoided_pct,
+            trap_severity,
+        });
+    }
+
+    // Rank domes highest baseline collision hazard first so priority target is index 0
+    domes.sort_by(|a, b| {
+        b.baseline_collision_index
+            .total_cmp(&a.baseline_collision_index)
+    });
+    let priority_dome_city = domes
+        .first()
+        .map(|d| d.city_name.clone())
+        .unwrap_or_else(|| "None".to_string());
+
+    let n = domes.len().max(1) as f64;
+    let sweep_levels = [0.0_f64, 25.0, 50.0, 75.0, 85.0, 100.0];
+    let mut curfew_sweep = Vec::with_capacity(sweep_levels.len());
+    let mut prev_lvl = 0.0_f64;
+    let mut prev_red = 0.0_f64;
+    for (idx, &lvl) in sweep_levels.iter().enumerate() {
+        let red = compute_lights_out_collision_reduction_pct(lvl);
+        let mut rad_acc = 0.0;
+        let mut ent_acc = 0.0;
+        for d in &domes_raw {
+            let r = effective_skyglow_radiance_nw(
+                d.peak_radiance_nw_cm2_sr,
+                hour,
+                true,
+                lvl,
+                cloud_amp,
+            );
+            rad_acc += r;
+            ent_acc += (1.0 - (-0.014 * r * (0.65 + 0.5 * d.glass_hazard_index)).exp()).clamp(0.0, 0.99);
+        }
+        let marginal = if idx == 0 {
+            0.0
+        } else {
+            ((red - prev_red) / ((lvl - prev_lvl).max(1.0) / 10.0)).max(0.0)
+        };
+        curfew_sweep.push(SkyglowCurfewSweepPoint {
+            lights_out_pct: lvl,
+            mean_mitigated_radiance_nw: rad_acc / n,
+            mean_entrainment_prob: ent_acc / n,
+            corridor_avoided_collision_pct: red,
+            marginal_reduction_per_10pct: marginal,
+        });
+        prev_lvl = lvl;
+        prev_red = red;
+    }
+
+    SkyglowMitigationReport {
+        schema_version: "aeroflyway_skyglow_audit_v1".to_string(),
+        region_code: region.code().to_string(),
+        region_label: region.label().to_string(),
+        hour_local: hour,
+        cloud_cover_frac: cloud,
+        cloud_amplification_factor: cloud_amp,
+        lights_out_pct: lo_pct,
+        priority_dome_city,
+        corridor_avoided_collision_pct: avoided_policy,
+        mean_baseline_radiance_nw: sum_base_rad / n,
+        mean_mitigated_radiance_nw: sum_mit_rad / n,
+        severe_or_critical_dome_count: severe_count,
+        domes,
+        curfew_sweep,
+    }
+}
+
+/// Formats a `SkyglowMitigationReport` as pretty-printed JSON.
+pub fn format_skyglow_audit_json(report: &SkyglowMitigationReport) -> Result<String, String> {
+    serde_json::to_string_pretty(report)
+        .map_err(|e| format!("Serialize skyglow audit JSON failed: {e}"))
+}
+
+/// Formats a `SkyglowMitigationReport` dome table as RFC 4180 CSV.
+pub fn format_skyglow_audit_csv(report: &SkyglowMitigationReport) -> String {
+    let mut out = String::from(
+        "region_code,hour_local,cloud_cover_frac,cloud_amplification_factor,lights_out_pct,city_name,lat,lon,peak_radiance_nw_cm2_sr,glass_hazard_index,baseline_zenith_radiance_nw,mitigated_zenith_radiance_nw,falchi_art_to_nat_ratio,bortle_class_baseline,bortle_class_mitigated,attraction_radius_km,entrainment_prob_baseline,entrainment_prob_mitigated,baseline_collision_index,mitigated_collision_index,avoided_collision_pct,trap_severity\n",
+    );
+    for d in &report.domes {
+        out.push_str(&format!(
+            "{},{:.1},{:.2},{:.3},{:.1},\"{}\",{:.4},{:.4},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{:.4},{:.4},{:.2},{:.2},{:.2},{}\n",
+            report.region_code,
+            report.hour_local,
+            report.cloud_cover_frac,
+            report.cloud_amplification_factor,
+            report.lights_out_pct,
+            d.city_name,
+            d.lat,
+            d.lon,
+            d.peak_radiance_nw_cm2_sr,
+            d.glass_hazard_index,
+            d.baseline_zenith_radiance_nw,
+            d.mitigated_zenith_radiance_nw,
+            d.falchi_art_to_nat_ratio,
+            d.bortle_class_baseline,
+            d.bortle_class_mitigated,
+            d.attraction_radius_km,
+            d.entrainment_prob_baseline,
+            d.entrainment_prob_mitigated,
+            d.baseline_collision_index,
+            d.mitigated_collision_index,
+            d.avoided_collision_pct,
+            d.trap_severity.as_str()
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod energetics_tests {
     use super::*;
@@ -2246,5 +2560,54 @@ mod energetics_tests {
         let csv = format_phenology_mismatch_csv(&high);
         assert_eq!(csv.lines().count(), 5);
         assert!(csv.contains("bird_arctic_shorebird"));
+    }
+
+    #[test]
+    fn skyglow_mitigation_audit_models_cloud_amplification_and_lights_out_reduction() {
+        let clear_unmit = compute_skyglow_mitigation_audit(
+            FlywayRegion::AtlanticAmericas,
+            0.0,
+            0.0,
+            1.0,
+        );
+        let overcast_unmit = compute_skyglow_mitigation_audit(
+            FlywayRegion::AtlanticAmericas,
+            0.0,
+            0.9,
+            1.0,
+        );
+        let overcast_curfew = compute_skyglow_mitigation_audit(
+            FlywayRegion::AtlanticAmericas,
+            85.0,
+            0.9,
+            1.0,
+        );
+
+        assert_eq!(overcast_curfew.schema_version, "aeroflyway_skyglow_audit_v1");
+        assert!(!overcast_curfew.domes.is_empty());
+        assert_eq!(overcast_curfew.curfew_sweep.len(), 6);
+
+        // Kyba et al. (2011) cloud amplification raises zenith skyglow brightness
+        assert!(overcast_unmit.cloud_amplification_factor > 3.0);
+        assert!(overcast_unmit.mean_baseline_radiance_nw > clear_unmit.mean_baseline_radiance_nw * 2.5);
+
+        // 85% BirdCast Lights-Out curfew strongly reduces radiance, entrainment, and collisions
+        assert!(overcast_curfew.mean_mitigated_radiance_nw < overcast_unmit.mean_mitigated_radiance_nw * 0.35);
+        assert!(overcast_curfew.corridor_avoided_collision_pct > 80.0);
+        for w in overcast_curfew.curfew_sweep.windows(2) {
+            assert!(w[1].corridor_avoided_collision_pct >= w[0].corridor_avoided_collision_pct);
+            assert!(w[1].mean_mitigated_radiance_nw <= w[0].mean_mitigated_radiance_nw);
+        }
+
+        // Priority dome is sorted highest baseline collision hazard first
+        for w in overcast_curfew.domes.windows(2) {
+            assert!(w[0].baseline_collision_index >= w[1].baseline_collision_index);
+        }
+        assert_eq!(overcast_curfew.priority_dome_city, overcast_curfew.domes[0].city_name);
+
+        let json = format_skyglow_audit_json(&overcast_curfew).expect("serialize skyglow json");
+        assert!(json.contains("aeroflyway_skyglow_audit_v1"));
+        let csv = format_skyglow_audit_csv(&overcast_curfew);
+        assert_eq!(csv.lines().count(), overcast_curfew.domes.len() + 1);
     }
 }

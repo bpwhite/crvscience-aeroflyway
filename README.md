@@ -15,6 +15,7 @@ Pure-Rust desktop aeroecology GIS (`#![forbid(unsafe_code)]` library core, `#![d
 - **CPU/GPU Parity for VIIRS Nighttime Skyglow & `Lights-Out` Curfews (`src/physics.rs`, `src/gpu_pipeline.rs`, `src/shaders/compute.wgsl`)**:
   - Models regional VIIRS Day/Night Band (`nW/cm^2/sr`) urban skyglow domes, `<300 m AGL` canopy disorientation (`flags & 8u`), and non-linear window-lit collision reduction (`Van Doren et al. 2021, PNAS`, exponent `1.68`).
   - Passes the exact `curfew_dim` multiplier inside the 192-byte (`12 x vec4`) `GpuSimUniforms` block so GPU compute and CPU `effective_skyglow_radiance_nw` match across both early-dusk shoulder dimming (`0.32`) and peak `23:00-06:00` curfew dimming (`0.88`).
+  - Computes corridor-wide VIIRS Skyglow & BirdCast `Lights-Out` Mitigation & Ecological Trap Audits (`compute_skyglow_mitigation_audit`) incorporating Kyba et al. (2011) overcast cloud-amplification, Falchi et al. (2016) Bortle Dark-Sky classes (`1–9`), metropolitan dome hazard ranking, and a 6-level (`0%–100%`) curfew policy sweep, exposed via `aeroflyway skyglow-audit` and `Ctrl+K` (`aeroflyway_skyglow_audit.json` / `.csv`).
 - **Metric Turbine Encounter Geometry, Continuous-Time Bat Hazard & Smart Curtailment Pareto Frontier (`src/shaders/compute.wgsl`, `src/physics.rs`, `src/cli.rs`)**:
   - Scales turbine longitudinal encounter boxes by `cos(lat)` metric factors (`|Δlat| < 0.032°`, `|Δlon| · cos(lat) < 0.032°`) and integrates rotor-zone bat collision probability with timestep-invariant Poisson hazard `1 - exp(-rate * dt)`.
   - Computes 11-point (`3.0–8.0 m/s`) Wind-Turbine Smart Curtailment & AEP-vs-Fatality Pareto Frontiers (`compute_curtailment_pareto_audit`) coupling a hub-height Rayleigh wind-speed distribution, IEC Class II cubic power curve, and Arnett (2011) / Baerwald (2009) nocturnal bat/avian activity kernels with automatic Pareto knee selection, exposed via `aeroflyway curtailment-audit` and `Ctrl+K` (`aeroflyway_curtailment_pareto.json` / `.csv`).
@@ -94,6 +95,9 @@ cargo run --release -- curtailment-audit --region atlantic --doy 270 --mean-wind
 # Compute 365-day spring green-wave advance & trophic mismatch audit across migratory guilds (JSON + CSV)
 cargo run --release -- phenology-audit --region palearctic --ssp ssp585 --out-dir exports
 
+# Compute VIIRS nighttime skyglow, cloud-amplification & BirdCast Lights-Out mitigation audit (JSON + CSV)
+cargo run --release -- skyglow-audit --region atlantic --lights-out 85 --cloud-cover 0.6 --out-dir exports
+
 # Headless live public API sync (Open-Meteo, CMIP6, CAMS, Radar S3, GLO-90 DEM, iNat, GBIF, USWTDB, eBird)
 cargo run --release -- sync --region pacific --ssp ssp245 --warmup-hours 12 \
   --db aeroflyway.db --export-dir exports
@@ -101,7 +105,7 @@ cargo run --release -- sync --region pacific --ssp ssp245 --warmup-hours 12 \
 
 ## Validation Suite & Empirical Metrics
 
-Run the full unit and headless integration validation suite (`37` tests across `src/lib.rs`, `src/main.rs`, and `tests/headless_validation.rs`):
+Run the full unit and headless integration validation suite (`39` tests across `src/lib.rs`, `src/main.rs`, and `tests/headless_validation.rs`):
 
 ```bash
 cargo test --all-targets
